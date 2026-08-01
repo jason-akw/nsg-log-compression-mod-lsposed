@@ -42,7 +42,10 @@ jobs:
           gradle-version: "8.9"
 
       - name: Check dynamic guard verifier
-        run: python -m py_compile tools/verify_dynamic_guard.py
+        run: >-
+          python -m py_compile
+          tools/verify_dynamic_guard.py
+          tools/verify_java_contracts.py
 
       - name: Build debug and release APKs
         run: gradle --no-daemon :app:assembleDebug :app:assembleRelease

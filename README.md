@@ -43,7 +43,7 @@ installed before the next rotation.
 ## Compatibility
 
 - Dynamically verified QuickTest releases: 4.7.14, 4.8.1, 4.8.3, 4.8.4,
-  4.8.7, and 4.8.8
+  4.8.6, 4.8.7, and 4.8.8
 - The 4.8.8 verification includes the Google Play package (`versionCode`
   `4080830`) and the provided qtrun release APK.
 - Package: `com.qtrun.QuickTest`
@@ -61,6 +61,7 @@ To verify another APK offline:
 
 ```text
 python tools/verify_dynamic_guard.py QuickTest-release.apk
+python tools/verify_java_contracts.py QuickTest-release.apk
 ```
 
 Built module APKs can also be checked for the Android R+
@@ -113,13 +114,13 @@ fallback. Its patch source and rebuild notes are under
 ## Verification
 
 Version 2.20's dynamic native locator passed simulated Android loading and
-relocation against all six QuickTest versions listed above, including both
-4.8.8 package variants. The Experiment
-screen inflater and concrete log-handler rename hook are also resolved at
-runtime, covering the obfuscated-class changes between 4.7.x and 4.8.x.
-Injected Preference key/title/summary fields are resolved from a live target
-Preference rather than assuming qtrun-only obfuscated names, covering the
-different AndroidX field layout in the Google Play flavor.
+relocation against all seven qtrun versions listed above, plus the Google Play
+4.8.8 package. The Experiment fragment, inflater, manager/screen/children
+graph, handler owner, handler Context, and Preference attach/setter members are
+resolved by runtime structure and method signature. No AndroidX obfuscated
+field or method name is embedded in those paths. The DEX contract verifier
+also passed every listed APK and detects incompatible future layouts before
+installation.
 
 The compression paths were tested on a Pixel 7 with QuickTest 4.8.8:
 

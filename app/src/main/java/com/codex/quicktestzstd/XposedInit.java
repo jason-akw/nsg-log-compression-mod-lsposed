@@ -28,12 +28,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
@@ -97,8 +100,10 @@ public final class XposedInit
             new HashMap<String, String>();
     private static final Map<String, String> automaticLogCompleted =
             new HashMap<String, String>();
-    private static final Set<Class<?>> hookedRenameHandlerClasses =
-            new HashSet<Class<?>>();
+    private static final Map<Class<?>, HandlerAccess> handlerAccessByClass =
+            new HashMap<Class<?>, HandlerAccess>();
+    private static final Set<Method> hookedHandlerMethods =
+            new HashSet<Method>();
     private static final Pattern CHANNEL_COMPRESS_PROPERTY = Pattern.compile(
             "(?im)(channels\\.[^\\r\\n=]+\\.compress\\s*=\\s*)"
                     + "(?:true|yes|1)");
@@ -157,6 +162,68 @@ public final class XposedInit
             this.key = key;
             this.title = title;
             this.summary = summary;
+        }
+    }
+
+    /** Runtime-resolved LogFileHandler contract; no obfuscated class is named. */
+    private static final class HandlerAccess {
+        final Field context;
+        final Method exists;
+        final Method openFileDescriptor;
+        final Method remove;
+        final Method renameTo;
+        final Method size;
+
+        HandlerAccess(
+                Field context,
+                Method exists,
+                Method openFileDescriptor,
+                Method remove,
+                Method renameTo,
+                Method size) {
+            this.context = context;
+            this.exists = exists;
+            this.openFileDescriptor = openFileDescriptor;
+            this.remove = remove;
+            this.renameTo = renameTo;
+            this.size = size;
+        }
+    }
+
+    /** Runtime-resolved AndroidX Preference graph for the Experiment screen. */
+    private static final class PreferenceUi {
+        final Object fragment;
+        final Object manager;
+        final Object screen;
+        final Context context;
+        final ArrayList<Object> children;
+        final Class<?> preferenceClass;
+        final Method findPreference;
+        final Method attachManager;
+        final Field parent;
+        final Field recycler;
+
+        PreferenceUi(
+                Object fragment,
+                Object manager,
+                Object screen,
+                Context context,
+                ArrayList<Object> children,
+                Class<?> preferenceClass,
+                Method findPreference,
+                Method attachManager,
+                Field parent,
+                Field recycler) {
+            this.fragment = fragment;
+            this.manager = manager;
+            this.screen = screen;
+            this.context = context;
+            this.children = children;
+            this.preferenceClass = preferenceClass;
+            this.findPreference = findPreference;
+            this.attachManager = attachManager;
+            this.parent = parent;
+            this.recycler = recycler;
         }
     }
 
@@ -284,37 +351,30 @@ public final class XposedInit
 
     private static void installExperimentSwitchHook(ClassLoader classLoader) {
         try {
-            Class<?> fragmentBase = XposedHelpers.findClass(
-                    "androidx.preference.c", classLoader);
-            Method inflateMethod = null;
-            for (Method method : fragmentBase.getDeclaredMethods()) {
-                Class<?>[] parameters = method.getParameterTypes();
-                if (method.getReturnType() == void.class
-                        && parameters.length == 2
-                        && parameters[0] == int.class
-                        && parameters[1] == String.class) {
-                    if (inflateMethod != null) {
-                        throw new IOException(
-                                "multiple PreferenceFragment inflate methods");
-                    }
-                    inflateMethod = method;
-                }
-            }
-            if (inflateMethod == null) {
-                throw new IOException(
-                        "PreferenceFragment inflate method not found");
-            }
+            Class<?> fragmentBase = findPreferenceFragmentBase(classLoader);
+            Method inflateMethod = findUniqueInstanceMethod(
+                    fragmentBase, void.class, int.class, String.class);
             XposedBridge.hookMethod(
                     inflateMethod,
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.args.length > 0
-                                    && param.args[0] instanceof Integer
-                                    && isExperimentPreferenceResource(
-                                            param.thisObject,
-                                            ((Integer) param.args[0]).intValue())) {
-                                addExperimentSwitch(param.thisObject);
+                            if (param.args.length == 0
+                                    || !(param.args[0] instanceof Integer)) {
+                                return;
+                            }
+                            try {
+                                PreferenceUi ui = resolvePreferenceUi(
+                                        param.thisObject);
+                                if (isExperimentPreferenceResource(
+                                        ui.context,
+                                        ((Integer) param.args[0]).intValue())) {
+                                    addExperimentSwitch(ui);
+                                }
+                            } catch (Throwable failure) {
+                                XposedBridge.log(
+                                        "QuickTest Log Zstd: Experiment runtime "
+                                                + "resolution failed: " + failure);
                             }
                         }
                     });
@@ -328,14 +388,497 @@ public final class XposedInit
     }
 
     private static boolean isExperimentPreferenceResource(
-            Object fragment, int resourceId) {
+            Context context, int resourceId) {
         try {
-            Context context = (Context) XposedHelpers.callMethod(fragment, "p");
             return context != null
                     && "pref_experiment".equals(
                             context.getResources().getResourceEntryName(resourceId));
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    private static Class<?> findPreferenceFragmentBase(ClassLoader classLoader)
+            throws IOException {
+        ArrayList<String> names = new ArrayList<String>();
+        names.add("androidx.preference.PreferenceFragmentCompat");
+        for (char letter = 'a'; letter <= 'z'; letter++) {
+            names.add("androidx.preference." + letter);
+            for (char digit = '0'; digit <= '9'; digit++) {
+                names.add("androidx.preference." + letter + digit);
+            }
+        }
+        try {
+            Object pathList = XposedHelpers.getObjectField(
+                    classLoader, "pathList");
+            Object dexElements = XposedHelpers.getObjectField(
+                    pathList, "dexElements");
+            int elementCount = Array.getLength(dexElements);
+            for (int index = 0; index < elementCount; index++) {
+                Object element = Array.get(dexElements, index);
+                Object dexFile = XposedHelpers.getObjectField(
+                        element, "dexFile");
+                if (dexFile == null) {
+                    continue;
+                }
+                Object value = XposedHelpers.callMethod(dexFile, "entries");
+                if (!(value instanceof Enumeration)) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Enumeration<Object> entries = (Enumeration<Object>) value;
+                while (entries.hasMoreElements()) {
+                    Object entry = entries.nextElement();
+                    if (entry instanceof String
+                            && ((String) entry).startsWith(
+                                    "androidx.preference.")
+                            && !names.contains(entry)) {
+                        names.add((String) entry);
+                    }
+                }
+            }
+        } catch (Throwable failure) {
+            XposedBridge.log(
+                    "QuickTest Log Zstd: class-loader DEX enumeration "
+                            + "unavailable; using structural name probes: "
+                            + failure);
+        }
+
+        Class<?> preferenceClass;
+        Class<?> recyclerClass;
+        try {
+            preferenceClass = Class.forName(
+                    "androidx.preference.Preference", false, classLoader);
+            recyclerClass = Class.forName(
+                    "androidx.recyclerview.widget.RecyclerView",
+                    false,
+                    classLoader);
+        } catch (ClassNotFoundException failure) {
+            throw new IOException("AndroidX Preference runtime is missing", failure);
+        }
+
+        Class<?> result = null;
+        for (String name : names) {
+            Class<?> candidate;
+            try {
+                candidate = Class.forName(name, false, classLoader);
+            } catch (ClassNotFoundException ignored) {
+                continue;
+            } catch (LinkageError ignored) {
+                continue;
+            }
+            if (!hasDeclaredInstanceMethod(
+                            candidate, void.class, int.class, String.class)
+                    || !hasDeclaredInstanceMethod(
+                            candidate, preferenceClass, String.class)
+                    || !hasInstanceFieldOfExactType(candidate, recyclerClass)) {
+                continue;
+            }
+            if (result != null && result != candidate) {
+                throw new IOException(
+                        "multiple PreferenceFragment candidates: "
+                                + result.getName() + ", " + candidate.getName());
+            }
+            result = candidate;
+        }
+        if (result == null) {
+            throw new IOException("PreferenceFragment runtime class not found");
+        }
+        XposedBridge.log(
+                "QuickTest Log Zstd: PreferenceFragment resolved dynamically: "
+                        + result.getName());
+        return result;
+    }
+
+    private static PreferenceUi resolvePreferenceUi(Object fragment)
+            throws Throwable {
+        if (fragment == null) {
+            throw new IOException("PreferenceFragment instance is null");
+        }
+        ClassLoader classLoader = fragment.getClass().getClassLoader();
+        Class<?> preferenceClass = Class.forName(
+                "androidx.preference.Preference", false, classLoader);
+        Class<?> preferenceGroupClass = Class.forName(
+                "androidx.preference.PreferenceGroup", false, classLoader);
+        Class<?> preferenceScreenClass = Class.forName(
+                "androidx.preference.PreferenceScreen", false, classLoader);
+        Class<?> recyclerClass = Class.forName(
+                "androidx.recyclerview.widget.RecyclerView",
+                false,
+                classLoader);
+
+        Object manager = null;
+        Object screen = null;
+        Field managerField = null;
+        Field screenField = null;
+        for (Field field : allInstanceFields(fragment.getClass())) {
+            if (!field.getType().getName().startsWith(
+                    "androidx.preference.")) {
+                continue;
+            }
+            field.setAccessible(true);
+            Object candidate = field.get(fragment);
+            if (candidate == null) {
+                continue;
+            }
+            Field candidateScreen = findOnlyInstanceFieldOfExactType(
+                    candidate.getClass(), preferenceScreenClass, false);
+            if (candidateScreen == null) {
+                continue;
+            }
+            Object candidateScreenValue = candidateScreen.get(candidate);
+            if (candidateScreenValue == null) {
+                continue;
+            }
+            if (manager != null && manager != candidate) {
+                throw new IOException(
+                        "multiple live PreferenceManager candidates: "
+                                + managerField + ", " + field);
+            }
+            manager = candidate;
+            screen = candidateScreenValue;
+            managerField = field;
+            screenField = candidateScreen;
+        }
+        if (manager == null || screen == null) {
+            throw new IOException("live PreferenceManager/PreferenceScreen not found");
+        }
+
+        Field contextField = findOnlyInstanceFieldOfExactType(
+                manager.getClass(), Context.class, true);
+        Object contextValue = contextField.get(manager);
+        if (!(contextValue instanceof Context)) {
+            throw new IOException("PreferenceManager Context is null");
+        }
+        Context context = (Context) contextValue;
+
+        Field childrenField = findUniqueDeclaredInstanceField(
+                preferenceGroupClass, ArrayList.class);
+        Object childrenValue = childrenField.get(screen);
+        if (!(childrenValue instanceof ArrayList)) {
+            throw new IOException("PreferenceGroup child list is null");
+        }
+        @SuppressWarnings("unchecked")
+        ArrayList<Object> children = (ArrayList<Object>) childrenValue;
+        for (Object child : children) {
+            if (!preferenceClass.isInstance(child)) {
+                throw new IOException(
+                        "PreferenceGroup child has unexpected type: "
+                                + (child == null
+                                        ? "null" : child.getClass().getName()));
+            }
+        }
+
+        Method findPreference = findUniqueInstanceMethod(
+                fragment.getClass(), preferenceClass, String.class);
+        Method attachManager = findUniqueInstanceMethod(
+                preferenceClass, void.class, managerField.getType());
+        Field parent = findOnlyInstanceFieldOfExactType(
+                preferenceClass, preferenceGroupClass, true);
+        Field recycler = findOnlyInstanceFieldOfExactType(
+                fragment.getClass(), recyclerClass, false);
+
+        XposedBridge.log(
+                "QuickTest Log Zstd: Preference graph resolved dynamically; "
+                        + "manager=" + managerField.getName()
+                        + "; screen=" + screenField.getName()
+                        + "; children=" + childrenField.getName()
+                        + "; find=" + findPreference.getName()
+                        + "; attach=" + attachManager.getName()
+                        + "; parent=" + parent.getName()
+                        + "; recycler="
+                        + (recycler == null ? "none" : recycler.getName()));
+        return new PreferenceUi(
+                fragment,
+                manager,
+                screen,
+                context,
+                children,
+                preferenceClass,
+                findPreference,
+                attachManager,
+                parent,
+                recycler);
+    }
+
+    private static void setTwoStateChecked(Object preference, boolean checked)
+            throws Throwable {
+        Class<?> twoStateClass = Class.forName(
+                "androidx.preference.TwoStatePreference",
+                false,
+                preference.getClass().getClassLoader());
+        Method setter = findUniqueDeclaredInstanceMethod(
+                twoStateClass, void.class, boolean.class);
+        invokeMethod(setter, preference, Boolean.valueOf(checked));
+        XposedBridge.log(
+                "QuickTest Log Zstd: TwoState setter resolved dynamically: "
+                        + setter.getName());
+    }
+
+    private static void configureListPreference(
+            Object preference,
+            String[] entries,
+            String[] values,
+            String currentValue) throws Throwable {
+        Class<?> listClass = preference.getClass();
+        ArrayList<Field> arrays = new ArrayList<Field>();
+        ArrayList<Field> strings = new ArrayList<Field>();
+        for (Field field : listClass.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())) {
+                continue;
+            }
+            field.setAccessible(true);
+            if (field.getType() == CharSequence[].class) {
+                arrays.add(field);
+            } else if (field.getType() == String.class) {
+                strings.add(field);
+            }
+        }
+        if (arrays.size() != 2 || strings.size() != 2) {
+            throw new IOException(
+                    "unexpected ListPreference layout: arrays="
+                            + arrays.size() + "; strings=" + strings.size());
+        }
+
+        Method findIndex = findUniqueDeclaredInstanceMethod(
+                listClass, int.class, String.class);
+        Field valueArray = null;
+        Field entryArray = null;
+        for (int index = 0; index < arrays.size(); index++) {
+            Field candidateValue = arrays.get(index);
+            Field candidateEntry = arrays.get(1 - index);
+            candidateValue.set(preference, values);
+            candidateEntry.set(preference, entries);
+            Object result = invokeMethod(
+                    findIndex, preference, values[0]);
+            if (result instanceof Integer
+                    && ((Integer) result).intValue() == 0) {
+                if (valueArray != null) {
+                    throw new IOException(
+                            "ListPreference value array is ambiguous");
+                }
+                valueArray = candidateValue;
+                entryArray = candidateEntry;
+            }
+        }
+        if (valueArray == null || entryArray == null) {
+            throw new IOException("ListPreference value array was not identified");
+        }
+        valueArray.set(preference, values);
+        entryArray.set(preference, entries);
+
+        Method setValue = findUniqueDeclaredInstanceMethod(
+                listClass, void.class, String.class);
+        invokeMethod(setValue, preference, currentValue);
+        Field valueField = null;
+        Field formatField = null;
+        for (Field field : strings) {
+            Object value = field.get(preference);
+            if (currentValue.equals(value)) {
+                if (valueField != null) {
+                    throw new IOException(
+                            "ListPreference value field is ambiguous");
+                }
+                valueField = field;
+            } else {
+                formatField = field;
+            }
+        }
+        if (valueField == null || formatField == null) {
+            throw new IOException("ListPreference String fields were not identified");
+        }
+        formatField.set(preference, "%s");
+        XposedBridge.log(
+                "QuickTest Log Zstd: ListPreference resolved dynamically; "
+                        + "entries=" + entryArray.getName()
+                        + "; values=" + valueArray.getName()
+                        + "; value=" + valueField.getName()
+                        + "; format=" + formatField.getName()
+                        + "; findIndex=" + findIndex.getName()
+                        + "; setValue=" + setValue.getName());
+    }
+
+    private static ArrayList<Field> allInstanceFields(Class<?> start) {
+        ArrayList<Field> result = new ArrayList<Field>();
+        for (Class<?> cursor = start;
+                cursor != null && cursor != Object.class;
+                cursor = cursor.getSuperclass()) {
+            for (Field field : cursor.getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers())) {
+                    result.add(field);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Field findOnlyInstanceFieldOfExactType(
+            Class<?> start, Class<?> type, boolean required) throws IOException {
+        Field result = null;
+        for (Field field : allInstanceFields(start)) {
+            if (field.getType() != type) {
+                continue;
+            }
+            if (result != null) {
+                throw new IOException(
+                        "multiple " + type.getName() + " fields in "
+                                + start.getName() + ": " + result + ", " + field);
+            }
+            field.setAccessible(true);
+            result = field;
+        }
+        if (required && result == null) {
+            throw new IOException(
+                    type.getName() + " field not found in " + start.getName());
+        }
+        return result;
+    }
+
+    private static Field findUniqueDeclaredInstanceField(
+            Class<?> type, Class<?> fieldType) throws IOException {
+        Field result = null;
+        for (Field field : type.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())
+                    || field.getType() != fieldType) {
+                continue;
+            }
+            if (result != null) {
+                throw new IOException(
+                        "multiple declared " + fieldType.getName()
+                                + " fields in " + type.getName());
+            }
+            field.setAccessible(true);
+            result = field;
+        }
+        if (result == null) {
+            throw new IOException(
+                    "declared " + fieldType.getName()
+                            + " field not found in " + type.getName());
+        }
+        return result;
+    }
+
+    private static boolean hasInstanceFieldOfExactType(
+            Class<?> start, Class<?> type) {
+        for (Field field : allInstanceFields(start)) {
+            if (field.getType() == type) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasDeclaredInstanceMethod(
+            Class<?> type,
+            Class<?> returnType,
+            Class<?>... parameterTypes) {
+        try {
+            findUniqueDeclaredInstanceMethod(
+                    type, returnType, parameterTypes);
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static Method findUniqueDeclaredInstanceMethod(
+            Class<?> type,
+            Class<?> returnType,
+            Class<?>... parameterTypes) throws IOException {
+        Method result = null;
+        for (Method method : type.getDeclaredMethods()) {
+            if (Modifier.isStatic(method.getModifiers())
+                    || method.getReturnType() != returnType
+                    || !sameParameters(
+                            method.getParameterTypes(), parameterTypes)) {
+                continue;
+            }
+            if (result != null) {
+                throw new IOException(
+                        "multiple methods matching "
+                                + methodDescriptor(returnType, parameterTypes)
+                                + " in " + type.getName());
+            }
+            method.setAccessible(true);
+            result = method;
+        }
+        if (result == null) {
+            throw new IOException(
+                    "method " + methodDescriptor(returnType, parameterTypes)
+                            + " not found in " + type.getName());
+        }
+        return result;
+    }
+
+    private static Method findUniqueInstanceMethod(
+            Class<?> start,
+            Class<?> returnType,
+            Class<?>... parameterTypes) throws IOException {
+        Method result = null;
+        for (Class<?> cursor = start;
+                cursor != null && cursor != Object.class;
+                cursor = cursor.getSuperclass()) {
+            for (Method method : cursor.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers())
+                        || method.getReturnType() != returnType
+                        || !sameParameters(
+                                method.getParameterTypes(), parameterTypes)) {
+                    continue;
+                }
+                if (result != null
+                        && !result.getName().equals(method.getName())) {
+                    throw new IOException(
+                            "multiple methods matching "
+                                    + methodDescriptor(returnType, parameterTypes)
+                                    + " in " + start.getName());
+                }
+                if (result == null) {
+                    method.setAccessible(true);
+                    result = method;
+                }
+            }
+        }
+        if (result == null) {
+            throw new IOException(
+                    "method " + methodDescriptor(returnType, parameterTypes)
+                            + " not found in " + start.getName());
+        }
+        return result;
+    }
+
+    private static boolean sameParameters(
+            Class<?>[] actual, Class<?>[] expected) {
+        if (actual.length != expected.length) {
+            return false;
+        }
+        for (int index = 0; index < actual.length; index++) {
+            if (actual[index] != expected[index]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String methodDescriptor(
+            Class<?> returnType, Class<?>[] parameters) {
+        StringBuilder result = new StringBuilder("(");
+        for (int index = 0; index < parameters.length; index++) {
+            if (index > 0) {
+                result.append(',');
+            }
+            result.append(parameters[index].getName());
+        }
+        return result.append(")->").append(returnType.getName()).toString();
+    }
+
+    private static Object invokeMethod(
+            Method method, Object receiver, Object... arguments)
+            throws Throwable {
+        try {
+            return method.invoke(receiver, arguments);
+        } catch (InvocationTargetException failure) {
+            Throwable cause = failure.getCause();
+            throw cause == null ? failure : cause;
         }
     }
 
@@ -348,8 +891,6 @@ public final class XposedInit
         try {
             final Class<?> serviceClass =
                     XposedHelpers.findClass("com.qtrun.sys.TestService", classLoader);
-            final Class<?> handlerBase =
-                    XposedHelpers.findClass("com.qtrun.sys.f", classLoader);
 
             XposedHelpers.findAndHookMethod(
                     serviceClass,
@@ -360,8 +901,7 @@ public final class XposedInit
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args.length > 0 && param.args[0] != null) {
                                 logFileHandler = param.args[0];
-                                installHandlerRenameHook(
-                                        param.args[0].getClass());
+                                installHandlerHooks(param.args[0]);
                                 XposedBridge.log("QuickTest Log Zstd: log handler captured");
                             }
                         }
@@ -443,48 +983,6 @@ public final class XposedInit
                         }
                     });
 
-            XposedHelpers.findAndHookMethod(
-                    handlerBase,
-                    "exists",
-                    String.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            ArchiveSession session = getActiveArchiveSession();
-                            if (session == null
-                                    || Boolean.TRUE.equals(INTERNAL_HANDLER_IO.get())
-                                    || param.args.length == 0
-                                    || !(param.args[0] instanceof String)) {
-                                return;
-                            }
-
-                            String path = (String) param.args[0];
-                            if (!Boolean.TRUE.equals(param.getResult())
-                                    || !isRawArchiveSource(path, session.destinationBase)
-                                    || getHandlerSize(param.thisObject, path) <= 0L) {
-                                return;
-                            }
-
-                            synchronized (session) {
-                                if (session.sourcePath != null
-                                        && !session.sourcePath.equals(path)) {
-                                    return;
-                                }
-                                session.handler = param.thisObject;
-                                if (session.sourcePath == null) {
-                                    session.sourcePath = path;
-                                }
-                                session.sourceForcedMissing = true;
-                            }
-                            param.setResult(Boolean.FALSE);
-                            XposedBridge.log(
-                                    "QuickTest Log Zstd: bypass native gzip for raw source "
-                                            + path + "; thread="
-                                            + Thread.currentThread().getName());
-                        }
-                    });
-
-            installHandlerRenameHook(handlerBase);
             XposedBridge.log("QuickTest Log Zstd: archive hooks installed");
         } catch (Throwable t) {
             XposedBridge.log(
@@ -492,29 +990,83 @@ public final class XposedInit
         }
     }
 
-    private static void installHandlerRenameHook(Class<?> handlerClass) {
-        if (handlerClass == null) {
+    private static void installHandlerHooks(Object handler) {
+        if (handler == null) {
             return;
         }
+        Class<?> handlerClass = handler.getClass();
         synchronized (RENAME_HOOK_LOCK) {
-            if (hookedRenameHandlerClasses.contains(handlerClass)) {
-                return;
+            try {
+                final HandlerAccess access = getHandlerAccess(handlerClass);
+                if (hookedHandlerMethods.add(access.exists)) {
+                    XposedBridge.hookMethod(
+                            access.exists,
+                            new XC_MethodHook() {
+                                @Override
+                                protected void afterHookedMethod(
+                                        MethodHookParam param) {
+                                    ArchiveSession session =
+                                            getActiveArchiveSession();
+                                    if (session == null
+                                            || Boolean.TRUE.equals(
+                                                    INTERNAL_HANDLER_IO.get())
+                                            || param.args.length == 0
+                                            || !(param.args[0] instanceof String)) {
+                                        return;
+                                    }
+
+                                    String path = (String) param.args[0];
+                                    if (!Boolean.TRUE.equals(param.getResult())
+                                            || !isRawArchiveSource(
+                                                    path,
+                                                    session.destinationBase)
+                                            || getHandlerSize(
+                                                    param.thisObject, path) <= 0L) {
+                                        return;
+                                    }
+
+                                    synchronized (session) {
+                                        if (session.sourcePath != null
+                                                && !session.sourcePath.equals(path)) {
+                                            return;
+                                        }
+                                        session.handler = param.thisObject;
+                                        if (session.sourcePath == null) {
+                                            session.sourcePath = path;
+                                        }
+                                        session.sourceForcedMissing = true;
+                                    }
+                                    param.setResult(Boolean.FALSE);
+                                    XposedBridge.log(
+                                            "QuickTest Log Zstd: bypass native gzip "
+                                                    + "for raw source " + path
+                                                    + "; thread="
+                                                    + Thread.currentThread().getName());
+                                }
+                            });
+                }
+                if (hookedHandlerMethods.add(access.renameTo)) {
+                    XposedBridge.hookMethod(
+                            access.renameTo,
+                            new XC_MethodHook() {
+                                @Override
+                                protected void beforeHookedMethod(
+                                        MethodHookParam param) throws Throwable {
+                                    handleArchiveRename(param);
+                                }
+                            });
+                }
+                XposedBridge.log(
+                        "QuickTest Log Zstd: handler contract resolved from "
+                                + handlerClass.getName()
+                                + "; owner="
+                                + access.exists.getDeclaringClass().getName()
+                                + "; context=" + access.context.getName());
+            } catch (Throwable failure) {
+                XposedBridge.log(
+                        "QuickTest Log Zstd: handler contract resolution failed for "
+                                + handlerClass.getName() + ": " + failure);
             }
-            Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(
-                    handlerClass,
-                    "renameTo",
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param)
-                                throws Throwable {
-                            handleArchiveRename(param);
-                        }
-                    });
-            hookedRenameHandlerClasses.add(handlerClass);
-            XposedBridge.log(
-                    "QuickTest Log Zstd: rename hook resolved dynamically for "
-                            + handlerClass.getName()
-                            + "; methods=" + hooks.size());
         }
     }
 
@@ -1599,31 +2151,14 @@ public final class XposedInit
     }
 
     /** Adds all persisted compression controls to Settings -> Experiment. */
-    private static void addExperimentSwitch(Object fragment) {
+    private static void addExperimentSwitch(PreferenceUi ui) {
         try {
-            Object manager = XposedHelpers.getObjectField(fragment, "Y");
-            Object screen = XposedHelpers.getObjectField(manager, "g");
-            Context context = (Context) XposedHelpers.callMethod(fragment, "p");
-            if (manager == null || screen == null || context == null) {
-                return;
-            }
-
-            @SuppressWarnings("unchecked")
-            ArrayList<Object> children =
-                    (ArrayList<Object>) XposedHelpers.getObjectField(screen, "Q");
-            if (children == null) {
-                return;
-            }
             PreferenceFields preferenceFields = resolvePreferenceFields(
-                    fragment, children);
+                    ui);
 
             boolean changed = false;
             changed |= addSwitchPreference(
-                    fragment,
-                    manager,
-                    screen,
-                    children,
-                    context,
+                    ui,
                     preferenceFields,
                     CompressionEngine.PREF_ZSTD,
                     "Save logs as Zstandard (.zst)",
@@ -1632,15 +2167,11 @@ public final class XposedInit
                             + "When disabled, the GZIP settings below are used. "
                             + "QuickTest restarts automatically when the native "
                             + "logger mode changes.",
-                    CompressionEngine.Settings.read(context).format
+                    CompressionEngine.Settings.read(ui.context).format
                             == CompressionEngine.Format.ZSTD);
 
             changed |= addListPreference(
-                    fragment,
-                    manager,
-                    screen,
-                    children,
-                    context,
+                    ui,
                     preferenceFields,
                     CompressionEngine.PREF_GZIP_LEVEL,
                     "GZIP compression level",
@@ -1652,28 +2183,23 @@ public final class XposedInit
                             "9 - Smallest"
                     },
                     new String[] {"1", "2", "3", "4", "5", "6", "7", "8", "9"},
-                    Integer.toString(CompressionEngine.Settings.read(context).gzipLevel));
+                    Integer.toString(
+                            CompressionEngine.Settings.read(ui.context).gzipLevel));
 
             changed |= addListPreference(
-                    fragment,
-                    manager,
-                    screen,
-                    children,
-                    context,
+                    ui,
                     preferenceFields,
                     CompressionEngine.PREF_GZIP_THREADS,
                     "GZIP worker threads",
                     threadEntries(),
                     threadValues(),
                     currentPreferenceString(
-                            context, CompressionEngine.PREF_GZIP_THREADS, "1"));
+                            ui.context,
+                            CompressionEngine.PREF_GZIP_THREADS,
+                            "1"));
 
             changed |= addListPreference(
-                    fragment,
-                    manager,
-                    screen,
-                    children,
-                    context,
+                    ui,
                     preferenceFields,
                     CompressionEngine.PREF_ZSTD_LEVEL,
                     "Zstandard compression level",
@@ -1683,25 +2209,24 @@ public final class XposedInit
                             "6", "9", "12", "15", "19", "22 - Smallest"
                     },
                     new String[] {"1", "3", "6", "9", "12", "15", "19", "22"},
-                    Integer.toString(CompressionEngine.Settings.read(context).zstdLevel));
+                    Integer.toString(
+                            CompressionEngine.Settings.read(ui.context).zstdLevel));
 
             changed |= addListPreference(
-                    fragment,
-                    manager,
-                    screen,
-                    children,
-                    context,
+                    ui,
                     preferenceFields,
                     CompressionEngine.PREF_ZSTD_THREADS,
                     "Zstandard worker threads",
                     threadEntries(),
                     threadValues(),
                     currentPreferenceString(
-                            context, CompressionEngine.PREF_ZSTD_THREADS, "1"));
+                            ui.context,
+                            CompressionEngine.PREF_ZSTD_THREADS,
+                            "1"));
 
             if (changed) {
-                XposedHelpers.callMethod(screen, "n");
-                Object recycler = XposedHelpers.getObjectField(fragment, "Z");
+                Object recycler = ui.recycler == null
+                        ? null : ui.recycler.get(ui.fragment);
                 if (recycler != null) {
                     Object adapter = XposedHelpers.callMethod(recycler, "getAdapter");
                     if (adapter != null) {
@@ -1718,64 +2243,49 @@ public final class XposedInit
     }
 
     private static boolean addSwitchPreference(
-            Object fragment,
-            Object manager,
-            Object screen,
-            ArrayList<Object> children,
-            Context context,
+            PreferenceUi ui,
             PreferenceFields fields,
             String key,
             String title,
             String summary,
             boolean checked) throws Throwable {
-        if (XposedHelpers.callMethod(fragment, "d", key) != null) {
+        if (invokeMethod(ui.findPreference, ui.fragment, key) != null) {
             return false;
         }
         Class<?> preferenceClass = XposedHelpers.findClass(
                 "androidx.preference.SwitchPreferenceCompat",
-                fragment.getClass().getClassLoader());
+                ui.fragment.getClass().getClassLoader());
         Object preference = newPreference(
-                preferenceClass, context, fields, key, title, summary);
-        XposedHelpers.setBooleanField(preference, "O", checked);
-        attachPreference(preference, manager, screen, children);
+                preferenceClass, ui.context, fields, key, title, summary);
+        setTwoStateChecked(preference, checked);
+        attachPreference(preference, ui);
         return true;
     }
 
     private static boolean addListPreference(
-            Object fragment,
-            Object manager,
-            Object screen,
-            ArrayList<Object> children,
-            Context context,
+            PreferenceUi ui,
             PreferenceFields fields,
             String key,
             String title,
             String[] entries,
             String[] values,
             String currentValue) throws Throwable {
-        if (XposedHelpers.callMethod(fragment, "d", key) != null) {
+        if (invokeMethod(ui.findPreference, ui.fragment, key) != null) {
             return false;
         }
         Class<?> preferenceClass = XposedHelpers.findClass(
                 "androidx.preference.ListPreference",
-                fragment.getClass().getClassLoader());
+                ui.fragment.getClass().getClassLoader());
         Object preference = newPreference(
-                preferenceClass, context, fields, key, title, null);
-        XposedHelpers.setObjectField(preference, "U", entries);
-        XposedHelpers.setObjectField(preference, "V", values);
-        XposedHelpers.setObjectField(preference, "W", currentValue);
-        XposedHelpers.setObjectField(preference, "X", "%s");
-        XposedHelpers.setBooleanField(preference, "Y", true);
-        attachPreference(preference, manager, screen, children);
+                preferenceClass, ui.context, fields, key, title, null);
+        configureListPreference(preference, entries, values, currentValue);
+        attachPreference(preference, ui);
         return true;
     }
 
     private static PreferenceFields resolvePreferenceFields(
-            Object fragment,
-            ArrayList<Object> children) throws Throwable {
-        ClassLoader classLoader = fragment.getClass().getClassLoader();
-        Class<?> preferenceClass = XposedHelpers.findClass(
-                "androidx.preference.Preference", classLoader);
+            PreferenceUi ui) throws Throwable {
+        Class<?> preferenceClass = ui.preferenceClass;
         ArrayList<Field> stringFields = new ArrayList<Field>();
         ArrayList<Field> textFields = new ArrayList<Field>();
         for (Field field : preferenceClass.getDeclaredFields()) {
@@ -1796,10 +2306,11 @@ public final class XposedInit
         }
 
         String knownKey = "disable_service_hiagent";
-        Object reference = XposedHelpers.callMethod(fragment, "d", knownKey);
+        Object reference = invokeMethod(
+                ui.findPreference, ui.fragment, knownKey);
         if (reference == null) {
             knownKey = null;
-            for (Object child : children) {
+            for (Object child : ui.children) {
                 if (!preferenceClass.isInstance(child)) {
                     continue;
                 }
@@ -1809,8 +2320,8 @@ public final class XposedInit
                             || ((String) value).length() == 0) {
                         continue;
                     }
-                    Object found = XposedHelpers.callMethod(
-                            fragment, "d", value);
+                    Object found = invokeMethod(
+                            ui.findPreference, ui.fragment, value);
                     if (found == child) {
                         reference = child;
                         knownKey = (String) value;
@@ -1905,13 +2416,10 @@ public final class XposedInit
     }
 
     private static void attachPreference(
-            Object preference,
-            Object manager,
-            Object screen,
-            ArrayList<Object> children) {
-        XposedHelpers.callMethod(preference, "o", manager);
-        XposedHelpers.setObjectField(preference, "J", screen);
-        children.add(preference);
+            Object preference, PreferenceUi ui) throws Throwable {
+        invokeMethod(ui.attachManager, preference, ui.manager);
+        ui.parent.set(preference, ui.screen);
+        ui.children.add(preference);
     }
 
     private static String[] threadEntries() {
@@ -1991,8 +2499,11 @@ public final class XposedInit
         try {
             removeQuietly(handler, temporaryPath);
 
-            sourceFd = (ParcelFileDescriptor) XposedHelpers.callMethod(
-                    handler, "openFileDescriptor", sourcePath, "r");
+            sourceFd = (ParcelFileDescriptor) invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).openFileDescriptor,
+                    sourcePath,
+                    "r");
             if (sourceFd == null) {
                 throw new IOException("raw log descriptor is null: " + sourcePath);
             }
@@ -2018,8 +2529,11 @@ public final class XposedInit
                 input = sourceInput;
             }
 
-            targetFd = (ParcelFileDescriptor) XposedHelpers.callMethod(
-                    handler, "openFileDescriptor", temporaryPath, "w");
+            targetFd = (ParcelFileDescriptor) invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).openFileDescriptor,
+                    temporaryPath,
+                    "w");
             if (targetFd == null) {
                 throw new IOException("archive target descriptor is null: " + temporaryPath);
             }
@@ -2045,7 +2559,11 @@ public final class XposedInit
             // Commit only after both input and encoder have closed. This also
             // supports recompressing a fallback gzip in place.
             removeQuietly(handler, finalPath);
-            XposedHelpers.callMethod(handler, "renameTo", temporaryPath, finalPath);
+            invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).renameTo,
+                    temporaryPath,
+                    finalPath);
 
             if (!sourcePath.equals(finalPath)) {
                 removeQuietly(handler, sourcePath);
@@ -2104,8 +2622,11 @@ public final class XposedInit
         INTERNAL_HANDLER_IO.set(Boolean.TRUE);
         try {
             removeQuietly(handler, stagedPath);
-            XposedHelpers.callMethod(
-                    handler, "renameTo", sourcePath, stagedPath);
+            invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).renameTo,
+                    sourcePath,
+                    stagedPath);
             if (!existsWithoutCreating(handler, stagedPath)
                     || getHandlerSize(handler, stagedPath) <= 0L) {
                 return null;
@@ -2564,23 +3085,15 @@ public final class XposedInit
     }
 
     private static void postArchiveStatus(final String text) {
-        final ClassLoader classLoader = targetClassLoader;
-        if (classLoader == null) {
-            return;
-        }
         try {
             new Handler(Looper.getMainLooper()).post(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        Class<?> activityClass = XposedHelpers.findClass(
-                                "com.qtrun.nsg.AdvancedActivity", classLoader);
-                        Object current = XposedHelpers.getStaticObjectField(
-                                activityClass, "M");
-                        if (!(current instanceof Activity)) {
+                        Activity activity = foregroundActivity;
+                        if (activity == null) {
                             return;
                         }
-                        Activity activity = (Activity) current;
                         int identifier = activity.getResources().getIdentifier(
                                 "wait_progress_tips",
                                 "id",
@@ -2626,9 +3139,107 @@ public final class XposedInit
         }
     }
 
+    private static HandlerAccess getHandlerAccess(Class<?> handlerClass)
+            throws IOException {
+        synchronized (RENAME_HOOK_LOCK) {
+            HandlerAccess cached = handlerAccessByClass.get(handlerClass);
+            if (cached != null) {
+                return cached;
+            }
+
+            Method exists = findNamedInstanceMethod(
+                    handlerClass, "exists", boolean.class, String.class);
+            Method openFileDescriptor = findNamedInstanceMethod(
+                    handlerClass,
+                    "openFileDescriptor",
+                    ParcelFileDescriptor.class,
+                    String.class,
+                    String.class);
+            Method remove = findNamedInstanceMethod(
+                    handlerClass, "remove", void.class, String.class);
+            Method renameTo = findNamedInstanceMethod(
+                    handlerClass,
+                    "renameTo",
+                    void.class,
+                    String.class,
+                    String.class);
+            Method size = findNamedInstanceMethod(
+                    handlerClass, "size", long.class, String.class);
+
+            Field context = null;
+            for (Class<?> cursor = handlerClass;
+                    cursor != null && cursor != Object.class;
+                    cursor = cursor.getSuperclass()) {
+                for (Field field : cursor.getDeclaredFields()) {
+                    if (!Modifier.isStatic(field.getModifiers())
+                            && field.getType() == Context.class) {
+                        if (context != null) {
+                            throw new IOException(
+                                    "multiple Context fields in handler hierarchy: "
+                                            + context + ", " + field);
+                        }
+                        field.setAccessible(true);
+                        context = field;
+                    }
+                }
+            }
+            if (context == null) {
+                throw new IOException(
+                        "Context field not found in " + handlerClass.getName());
+            }
+
+            HandlerAccess resolved = new HandlerAccess(
+                    context,
+                    exists,
+                    openFileDescriptor,
+                    remove,
+                    renameTo,
+                    size);
+            handlerAccessByClass.put(handlerClass, resolved);
+            return resolved;
+        }
+    }
+
+    private static Method findNamedInstanceMethod(
+            Class<?> start,
+            String name,
+            Class<?> returnType,
+            Class<?>... parameterTypes) throws IOException {
+        for (Class<?> cursor = start;
+                cursor != null && cursor != Object.class;
+                cursor = cursor.getSuperclass()) {
+            for (Method method : cursor.getDeclaredMethods()) {
+                if (!Modifier.isStatic(method.getModifiers())
+                        && name.equals(method.getName())
+                        && method.getReturnType() == returnType
+                        && sameParameters(
+                                method.getParameterTypes(), parameterTypes)) {
+                    method.setAccessible(true);
+                    return method;
+                }
+            }
+        }
+        throw new IOException(
+                "method not found: " + start.getName() + "." + name
+                        + methodDescriptor(returnType, parameterTypes));
+    }
+
+    private static Object invokeHandler(
+            Object handler, Method method, Object... arguments) throws Throwable {
+        try {
+            return method.invoke(handler, arguments);
+        } catch (InvocationTargetException failure) {
+            Throwable cause = failure.getCause();
+            throw cause == null ? failure : cause;
+        }
+    }
+
     private static boolean existsWithoutCreating(Object handler, String path) {
         try {
-            Object result = XposedHelpers.callMethod(handler, "exists", path);
+            Object result = invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).exists,
+                    path);
             return Boolean.TRUE.equals(result);
         } catch (Throwable ignored) {
             return false;
@@ -2672,7 +3283,10 @@ public final class XposedInit
 
     private static long getHandlerSize(Object handler, String path) {
         try {
-            Object result = XposedHelpers.callMethod(handler, "size", path);
+            Object result = invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).size,
+                    path);
             return result instanceof Number ? ((Number) result).longValue() : -1L;
         } catch (Throwable ignored) {
             return -1L;
@@ -2684,7 +3298,10 @@ public final class XposedInit
             return;
         }
         try {
-            XposedHelpers.callMethod(handler, "remove", path);
+            invokeHandler(
+                    handler,
+                    getHandlerAccess(handler.getClass()).remove,
+                    path);
         } catch (Throwable ignored) {
             // Missing stale or temporary document.
         }
@@ -2695,7 +3312,8 @@ public final class XposedInit
             return null;
         }
         try {
-            Object context = XposedHelpers.getObjectField(handler, "b");
+            Object context = getHandlerAccess(
+                    handler.getClass()).context.get(handler);
             return context instanceof Context ? (Context) context : null;
         } catch (Throwable ignored) {
             return null;
