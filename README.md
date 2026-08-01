@@ -44,6 +44,8 @@ installed before the next rotation.
 
 - Dynamically verified QuickTest releases: 4.7.14, 4.8.1, 4.8.3, 4.8.4,
   4.8.7, and 4.8.8
+- The 4.8.8 verification includes the Google Play package (`versionCode`
+  `4080830`) and the provided qtrun release APK.
 - Package: `com.qtrun.QuickTest`
 - Android 6.0 or newer
 - ARM64 devices
@@ -59,6 +61,14 @@ To verify another APK offline:
 
 ```text
 python tools/verify_dynamic_guard.py QuickTest-release.apk
+```
+
+Built module APKs can also be checked for the Android R+
+`resources.arsc` packaging rule, Xposed entry point, ARM64 native payloads,
+16 KiB ELF page alignment, and the exported dynamic-guard JNI entry point:
+
+```text
+python tools/verify_module_apk.py app-debug.apk
 ```
 
 ## Install
@@ -103,7 +113,8 @@ fallback. Its patch source and rebuild notes are under
 ## Verification
 
 Version 2.20's dynamic native locator passed simulated Android loading and
-relocation against all six QuickTest versions listed above. The Experiment
+relocation against all six QuickTest versions listed above, including both
+4.8.8 package variants. The Experiment
 screen inflater and concrete log-handler rename hook are also resolved at
 runtime, covering the obfuscated-class changes between 4.7.x and 4.8.x.
 

@@ -23,7 +23,7 @@ android {
         versionName "2.20"
 
         ndk {
-            // The native QuickTest 4.8.8 guard and its offsets are ARM64-only.
+            // QuickTest's ArchiveCompressor and the dynamic native guard are ARM64-only.
             abiFilters "arm64-v8a"
         }
     }

@@ -33,7 +33,10 @@ provided ARM64 QuickTest releases:
 - 4.8.3
 - 4.8.4
 - 4.8.7
-- 4.8.8
+- 4.8.8 (Google Play `versionCode 4080830` and qtrun release)
+
+Both 4.8.8 APKs expose the same ARM64 `libqtrun_arch_jni.so` SHA-256:
+`b2e817948e3bf933a6620ab135c149293acb5110d589682ec1a087b5fdb3d79d`.
 
 Run the verifier against another APK before installation:
 
