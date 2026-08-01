@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build components
+        run: >-
+          sdkmanager
+          "platforms;android-35"
+          "build-tools;35.0.0"
+          "ndk;27.2.12479018"
+          "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build release APK and unit tests
+        run: >-
+          gradle --no-daemon
+          :app:testDebugUnitTest
+          :app:assembleRelease
+
+      - name: Download pinned APK signer
+        run: |
+          curl --fail --location --retry 3 \
+            --output uber-apk-signer-1.3.0.jar \
+            https://github.com/patrickfav/uber-apk-signer/releases/download/v1.3.0/uber-apk-signer-1.3.0.jar
+          echo "e1299fd6fcf4da527dd53735b56127e8ea922a321128123b9c32d619bba1d835  uber-apk-signer-1.3.0.jar" \
+            | sha256sum --check --strict
+
+      - name: Sign with the v2.19-compatible certificate
+        id: package
+        run: |
+          mkdir -p signing signed
+          (cd signing && jar xf ../uber-apk-signer-1.3.0.jar debug.keystore)
+          java -jar uber-apk-signer-1.3.0.jar \
+            --apks app/build/outputs/apk/release/app-release-unsigned.apk \
+            --ksDebug signing/debug.keystore \
+            --out signed
+          apk_name="QuickTest-Log-Compression-LSPosed-${GITHUB_REF_NAME}.apk"
+          mv signed/app-release-aligned-debugSigned.apk "$apk_name"
+          echo "apk_path=$apk_name" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signed APK
+        env:
+          APK_PATH: ${{ steps.package.outputs.apk_path }}
+        run: |
+          python tools/verify_module_apk.py "$APK_PATH"
+          signature="$($ANDROID_HOME/build-tools/35.0.0/apksigner verify \
+            --verbose --print-certs "$APK_PATH")"
+          echo "$signature"
+          grep -q "Verified using v1 scheme (JAR signing): true" <<< "$signature"
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<< "$signature"
+          grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" <<< "$signature"
+          grep -qi "1e08a903aef9c3a721510b64ec764d01d3d094eb954161b62544ea8f187b5953" \
+            <<< "$signature"
+
+      - name: Prepare release notes
+        id: notes
+        env:
+          APK_PATH: ${{ steps.package.outputs.apk_path }}
+        run: |
+          notes_file="RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+          output="$RUNNER_TEMP/release-notes.md"
+          if [[ -f "$notes_file" ]]; then
+            cp "$notes_file" "$output"
+          else
+            printf '# NSG Log Compression Mod %s\n' "$GITHUB_REF_NAME" > "$output"
+          fi
+          sha256="$(sha256sum "$APK_PATH" | awk '{print toupper($1)}')"
+          {
+            printf '\n## APK checksum\n\n'
+            printf '`%s`\n\n' "$APK_PATH"
+            printf 'SHA-256:\n`%s`\n' "$sha256"
+          } >> "$output"
+          echo "notes_path=$output" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_PATH: ${{ steps.package.outputs.apk_path }}
+          NOTES_PATH: ${{ steps.notes.outputs.notes_path }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file "$NOTES_PATH" \
+              --latest
+            gh release upload "$GITHUB_REF_NAME" "$APK_PATH" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$APK_PATH" \
+              --verify-tag \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file "$NOTES_PATH" \
+              --latest
+          fi
