@@ -5,7 +5,8 @@ The verifier intentionally uses only the Python standard library so it can run
 both locally and on GitHub Actions. It covers the package invariants that have
 caused real installation/runtime failures: stored/aligned resources.arsc,
 required Xposed assets, ARM64-only native payloads, 16 KiB-compatible ELF load
-segments, and the exported native guard/rapidgzip JNI entry points.
+segments, recommended LSPosed scope metadata, and the exported native
+guard/rapidgzip JNI entry points.
 """
 
 from __future__ import annotations
@@ -241,6 +242,13 @@ def verify(apk: Path) -> list[ElfSummary]:
         xposed_entry = archive.read("assets/xposed_init").strip()
         require(xposed_entry == XPOSED_ENTRY,
                 f"unexpected Xposed entry: {xposed_entry!r}")
+        manifest = archive.read("AndroidManifest.xml")
+        require(
+                b"xposedscope" in manifest
+                or "xposedscope".encode("utf-16le") in manifest,
+                "AndroidManifest.xml is missing xposedscope metadata")
+        require(b"xposed_scope" in archive.read("resources.arsc"),
+                "resources.arsc is missing the xposed_scope array")
 
         dex_entries = sorted(
             name for name in names

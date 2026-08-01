@@ -25,6 +25,12 @@ The module-provided interface is English-only. All controls are added under
 - Runs manual archive compression on a background worker after atomically
   staging the current raw log, allowing progress to render before compression
   completes.
+- Declares QuickTest (`com.qtrun.QuickTest`) as the recommended LSPosed scope.
+- Keeps existing `.gz` names unchanged while viewing logs; `.zst` presentation
+  rewriting is limited to the active Zstandard save operation.
+- Marks the already-decoded rapidgzip socket as a plain log for QuickTest's
+  native reader, preventing a second GZIP decode while retaining the visible
+  `.gz` filename.
 
 ## Settings
 
@@ -70,8 +76,9 @@ python tools/verify_java_contracts.py QuickTest-release.apk
 ```
 
 Built module APKs can also be checked for the Android R+
-`resources.arsc` packaging rule, Xposed entry point, ARM64 native payloads,
-16 KiB ELF page alignment, and the exported dynamic-guard JNI entry point:
+`resources.arsc` packaging rule, Xposed entry point and recommended scope,
+ARM64 native payloads, 16 KiB ELF page alignment, and the exported
+dynamic-guard JNI entry point:
 
 ```text
 python tools/verify_module_apk.py app-debug.apk
@@ -83,7 +90,7 @@ python tools/verify_module_apk.py app-debug.apk
    [latest release](../../releases/latest).
 2. Install the APK.
 3. Enable `QuickTest Log Zstd` in LSPosed.
-4. Scope the module to QuickTest (`com.qtrun.QuickTest`).
+4. Confirm the preselected QuickTest scope (`com.qtrun.QuickTest`).
 5. Restart QuickTest, then open `Settings > Experiment`.
 
 ## Build
@@ -150,6 +157,12 @@ The rapidgzip read path was tested separately on an ARM64 Android 16 device:
 - On the same device, decoding a 520.6 MB log to `/dev/null` took 1.13 s with
   one worker and 0.65 s with eight workers; the eight-worker run peaked at ten
   process threads including the test main/monitor threads.
+- The exact 632.8 MB Pixel 7 test log decoded to 1,903,495,044 bytes with an
+  identical SHA-256 digest using one and eight workers. The native harness took
+  15.3 s with one worker and 6.4 s with eight workers.
+- The full QuickTest 4.8.8 viewer flow reached `Replaying (Available)` with the
+  same file while Zstandard output was enabled. The UI retained the original
+  `.gz` name and the module log confirmed eight rapidgzip workers.
 
 Useful LSPosed verification messages include:
 

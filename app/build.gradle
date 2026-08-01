@@ -19,8 +19,8 @@ android {
         applicationId "com.codex.quicktestzstd"
         minSdk 23
         targetSdk 35
-        versionCode 41
-        versionName "2.21"
+        versionCode 42
+        versionName "2.22"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -88,6 +88,7 @@ dependencies {
 
     androidTestImplementation "androidx.test:runner:1.7.0"
     androidTestImplementation "androidx.test.ext:junit:1.3.0"
+    testImplementation "junit:junit:4.13.2"
 }
 
 tasks.register("extractZstdNative", Sync) {

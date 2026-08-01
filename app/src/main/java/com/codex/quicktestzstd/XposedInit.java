@@ -63,6 +63,8 @@ public final class XposedInit
     private static final String ARCHIVE_EXTRA = "quicktest_zstd_archive_session";
     private static final String SAVE_TOAST_PATH_EXTRA =
             "quicktest_zstd_save_toast_path";
+    private static final String SAVE_TOAST_SESSION_EXTRA =
+            "quicktest_zstd_save_toast_session";
     private static final int PENDING_INTENT_FLAG_IMMUTABLE = 0x04000000;
     private static final long ARCHIVE_SESSION_MAX_NANOS = 120L * 1000L * 1000L * 1000L;
     private static final ThreadLocal<ArchiveSession> ACTIVE_ARCHIVE =
@@ -242,6 +244,7 @@ public final class XposedInit
         targetClassLoader = lpparam.classLoader;
         installCompressionActivityHook();
         installReadHook();
+        installDecodedGzipNameHook(lpparam.classLoader);
         installExperimentSwitchHook(lpparam.classLoader);
         installArchiveHooks(lpparam.classLoader);
         installTraceLoggerHooks(lpparam.classLoader);
@@ -422,6 +425,50 @@ public final class XposedInit
                                 + "stream restored: rapidgzip=" + rapidFailure
                                 + "; java=" + fallbackFailure);
             }
+        }
+    }
+
+    /**
+     * QuickTest copies the ContentResolver stream into a socket and passes the
+     * source URI to its native reader. Once this module has decoded GZIP in the
+     * stream hook, hide only the internal GZIP suffix so native openFile does
+     * not try to decompress the plain socket bytes a second time. The UI keeps
+     * the original display name separately.
+     */
+    private static void installDecodedGzipNameHook(ClassLoader classLoader) {
+        try {
+            Class<?> serviceClass = XposedHelpers.findClass(
+                    "com.qtrun.sys.TestService", classLoader);
+            XposedHelpers.findAndHookMethod(
+                    serviceClass,
+                    "openFile",
+                    ParcelFileDescriptor.class,
+                    String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args.length < 2
+                                    || !(param.args[1] instanceof String)) {
+                                return;
+                            }
+                            String original = (String) param.args[1];
+                            String decoded = DecodedGzipName.forNativeReader(original);
+                            if (decoded == null) {
+                                return;
+                            }
+                            param.args[1] = decoded;
+                            XposedBridge.log(
+                                    "QuickTest Log Compression: native reader receives "
+                                            + "decoded GZIP as plain log; source="
+                                            + original + "; internal=" + decoded);
+                        }
+                    });
+            XposedBridge.log(
+                    "QuickTest Log Compression: decoded GZIP native-name hook installed");
+        } catch (Throwable failure) {
+            XposedBridge.log(
+                    "QuickTest Log Compression: decoded GZIP native-name hook failed: "
+                            + failure);
         }
     }
 
@@ -2176,32 +2223,38 @@ public final class XposedInit
                                     || !(param.args[1] instanceof Object[])) {
                                 return;
                             }
-                            CompressionEngine.Settings settings =
-                                    CompressionEngine.Settings.read(
-                                            (Context) param.thisObject);
-                            if (!settings.replacesNativeGzip()) {
+                            ArchiveSession session = getActiveArchiveSession();
+                            if (session == null
+                                    || !session.settings.replacesNativeGzip()) {
                                 return;
+                            }
+                            String expectedGzipPath = makeArchiveGzipDestination(
+                                    session.destinationBase);
+                            String expectedFinalPath = session.finalPath;
+                            if (expectedFinalPath == null) {
+                                expectedFinalPath = makeCompressedDestination(
+                                        expectedGzipPath,
+                                        session.settings.format);
                             }
                             Object[] values = (Object[]) param.args[1];
                             for (int i = 0; i < values.length; i++) {
                                 if (values[i] instanceof String) {
                                     String value = (String) values[i];
-                                    String lower =
-                                            value.toLowerCase(Locale.ROOT);
-                                    if (settings.format
-                                                    == CompressionEngine.Format.ZSTD
-                                            && lower.endsWith(".log.gz")) {
-                                        value = value.substring(
-                                                0, value.length() - 3)
-                                                + ".zst";
-                                        values[i] = value;
-                                        lower = value.toLowerCase(Locale.ROOT);
-                                    }
-                                    if (lower.endsWith(".log.gz")
-                                            || lower.endsWith(".log.zst")
-                                            || lower.endsWith(".log.zstd")) {
+                                    String displayPath =
+                                            ArchiveDisplayName.forActiveSave(
+                                                    value,
+                                                    expectedGzipPath,
+                                                    expectedFinalPath,
+                                                    session.settings.format
+                                                            == CompressionEngine.Format.ZSTD);
+                                    if (displayPath != null) {
+                                        values[i] = displayPath;
                                         param.setObjectExtra(
-                                                SAVE_TOAST_PATH_EXTRA, value);
+                                                SAVE_TOAST_PATH_EXTRA,
+                                                displayPath);
+                                        param.setObjectExtra(
+                                                SAVE_TOAST_SESSION_EXTRA,
+                                                session);
                                     }
                                 }
                             }
@@ -2211,7 +2264,12 @@ public final class XposedInit
                         protected void afterHookedMethod(MethodHookParam param) {
                             Object path = param.getObjectExtra(
                                     SAVE_TOAST_PATH_EXTRA);
-                            ArchiveSession session = crossThreadArchive;
+                            Object sessionExtra = param.getObjectExtra(
+                                    SAVE_TOAST_SESSION_EXTRA);
+                            ArchiveSession session = sessionExtra
+                                            instanceof ArchiveSession
+                                    ? (ArchiveSession) sessionExtra
+                                    : null;
                             if (path instanceof String
                                     && session != null
                                     && session.asynchronous

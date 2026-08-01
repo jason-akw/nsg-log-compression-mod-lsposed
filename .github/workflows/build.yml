@@ -53,6 +53,7 @@ jobs:
           :app:assembleDebug
           :app:assembleRelease
           :app:assembleDebugAndroidTest
+          :app:testDebugUnitTest
 
       - name: Verify module APK packaging
         run: >-
