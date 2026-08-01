@@ -54,8 +54,8 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Adds transparent zstd log reading and an optional zstd-only archive path to
- * QuickTest releases with the Arch logging runtime.
+ * Adds transparent rapidgzip/Zstandard log reading and configurable archive
+ * compression to QuickTest releases with the Arch logging runtime.
  */
 public final class XposedInit
         implements IXposedHookLoadPackage, IXposedHookZygoteInit {
@@ -284,8 +284,8 @@ public final class XposedInit
 
     /**
      * QuickTest copies ContentResolver streams into a socket consumed by its
-     * native reader. Decode zstd before that copy and always return probe bytes
-     * to the stream so a failed type check never consumes the file header.
+     * native reader. Decode gzip/zstd before that copy and always restore probe
+     * bytes so a failed type check never consumes the file header.
      */
     private static void installReadHook() {
         try {
@@ -298,6 +298,7 @@ public final class XposedInit
                         protected void afterHookedMethod(MethodHookParam param) {
                             Object result = param.getResult();
                             if (!(result instanceof InputStream)
+                                    || result instanceof RapidGzipInputStream
                                     || result instanceof
                                             com.github.luben.zstd.ZstdInputStream
                                     || result instanceof
@@ -309,43 +310,118 @@ public final class XposedInit
 
                             ContentResolver resolver = (ContentResolver) param.thisObject;
                             Uri uri = (Uri) param.args[0];
-                            boolean metadataMatch = isZstdDocument(resolver, uri);
                             PushbackInputStream probe =
                                     new PushbackInputStream((InputStream) result, 4);
-                            boolean magicMatch;
+                            boolean zstdMagicMatch;
+                            boolean gzipMagicMatch;
                             try {
-                                magicMatch = hasZstdMagic(probe);
+                                zstdMagicMatch = hasZstdMagic(probe);
+                                gzipMagicMatch = hasGzipMagic(probe);
                             } catch (Throwable t) {
                                 param.setResult(probe);
                                 XposedBridge.log(
-                                        "QuickTest Log Zstd: read probe failed, stream restored: " + t);
+                                        "QuickTest Log Compression: read probe failed, "
+                                                + "stream restored: " + t);
                                 return;
                             }
 
-                            if (!metadataMatch && !magicMatch) {
+                            // Magic handles normal archives without querying the
+                            // provider twice for every unrelated stream QuickTest opens.
+                            boolean zstdMetadataMatch = false;
+                            boolean gzipMetadataMatch = false;
+                            if (!zstdMagicMatch && !gzipMagicMatch) {
+                                zstdMetadataMatch = isZstdDocument(resolver, uri);
+                                if (!zstdMetadataMatch) {
+                                    gzipMetadataMatch = isGzipDocument(resolver, uri);
+                                }
+                            }
+
+                            boolean decodeZstd = zstdMagicMatch
+                                    || (!gzipMagicMatch && zstdMetadataMatch);
+                            boolean decodeGzip = gzipMagicMatch
+                                    || (!zstdMagicMatch && gzipMetadataMatch);
+                            if (!decodeZstd && !decodeGzip) {
                                 param.setResult(probe);
                                 return;
                             }
 
-                            try {
-                                param.setResult(
-                                        CompressionEngine.openZstdInputStream(
-                                                currentApplicationContext(),
-                                                probe));
-                                XposedBridge.log(
-                                        "QuickTest Log Zstd: decoding " + uri
-                                                + " metadata=" + metadataMatch
-                                                + " magic=" + magicMatch);
-                            } catch (Throwable t) {
-                                param.setResult(probe);
-                                XposedBridge.log(
-                                        "QuickTest Log Zstd: decoder setup failed, stream restored: " + t);
+                            if (decodeZstd) {
+                                try {
+                                    param.setResult(
+                                            CompressionEngine.openZstdInputStream(
+                                                    currentApplicationContext(),
+                                                    probe));
+                                    XposedBridge.log(
+                                            "QuickTest Log Compression: zstd decoding " + uri
+                                                    + " metadata=" + zstdMetadataMatch
+                                                    + " magic=" + zstdMagicMatch);
+                                } catch (Throwable t) {
+                                    param.setResult(probe);
+                                    XposedBridge.log(
+                                            "QuickTest Log Compression: zstd decoder setup "
+                                                    + "failed, stream restored: " + t);
+                                }
+                                return;
                             }
+
+                            openRapidGzipStream(param, resolver, uri, probe,
+                                    gzipMetadataMatch, gzipMagicMatch);
                         }
                     });
-            XposedBridge.log("QuickTest Log Zstd: read hook installed");
+            XposedBridge.log(
+                    "QuickTest Log Compression: rapidgzip/zstd read hook installed");
         } catch (Throwable t) {
-            XposedBridge.log("QuickTest Log Zstd: read hook installation failed: " + t);
+            XposedBridge.log(
+                    "QuickTest Log Compression: read hook installation failed: " + t);
+        }
+    }
+
+    private static void openRapidGzipStream(
+            XC_MethodHook.MethodHookParam param,
+            ContentResolver resolver,
+            Uri uri,
+            PushbackInputStream original,
+            boolean metadataMatch,
+            boolean magicMatch) {
+        ParcelFileDescriptor descriptor = null;
+        try {
+            descriptor = resolver.openFileDescriptor(uri, "r");
+            if (descriptor == null) {
+                throw new IOException("gzip document descriptor is null");
+            }
+            Context context = currentApplicationContext();
+            int workers = CompressionEngine.readRapidGzipThreads(context);
+            RapidGzipInputStream stream = RapidGzipInputStream.open(
+                    context,
+                    moduleApkPath,
+                    descriptor.getFd(),
+                    workers);
+            closeQuietly(descriptor);
+            descriptor = null;
+            closeQuietly(original);
+            param.setResult(stream);
+            XposedBridge.log(
+                    "QuickTest Log Compression: rapidgzip "
+                            + RapidGzipInputStream.version()
+                            + " decoding " + uri
+                            + "; workers=" + (workers == 0 ? "auto" : workers)
+                            + "; metadata=" + metadataMatch
+                            + "; magic=" + magicMatch);
+        } catch (Throwable rapidFailure) {
+            closeQuietly(descriptor);
+            try {
+                param.setResult(new GZIPInputStream(original, 128 * 1024));
+                XposedBridge.log(
+                        "QuickTest Log Compression: rapidgzip setup failed; "
+                                + "Java gzip fallback active for " + uri
+                                + ": " + rapidFailure);
+            } catch (Throwable fallbackFailure) {
+                param.setResult(original);
+                XposedBridge.log(
+                        "QuickTest Log Compression: gzip decoder setup failed, "
+                                + "stream restored: rapidgzip=" + rapidFailure
+                                + "; java=" + fallbackFailure);
+            }
         }
     }
 
@@ -2173,6 +2249,18 @@ public final class XposedInit
             changed |= addListPreference(
                     ui,
                     preferenceFields,
+                    CompressionEngine.PREF_RAPIDGZIP_THREADS,
+                    "GZIP read worker threads",
+                    threadEntries(),
+                    threadValues(),
+                    currentPreferenceString(
+                            ui.context,
+                            CompressionEngine.PREF_RAPIDGZIP_THREADS,
+                            "auto"));
+
+            changed |= addListPreference(
+                    ui,
+                    preferenceFields,
                     CompressionEngine.PREF_GZIP_LEVEL,
                     "GZIP compression level",
                     new String[] {
@@ -3351,6 +3439,35 @@ public final class XposedInit
                 && (header[3] & 0xff) == 0xfd;
     }
 
+    private static boolean hasGzipMagic(PushbackInputStream stream) throws IOException {
+        byte[] header = new byte[2];
+        int count = 0;
+        IOException readFailure = null;
+        try {
+            while (count < header.length) {
+                int read = stream.read(header, count, header.length - count);
+                if (read < 0) {
+                    break;
+                }
+                if (read > 0) {
+                    count += read;
+                }
+            }
+        } catch (IOException error) {
+            readFailure = error;
+        } finally {
+            if (count > 0) {
+                stream.unread(header, 0, count);
+            }
+        }
+        if (readFailure != null) {
+            throw readFailure;
+        }
+        return count == 2
+                && (header[0] & 0xff) == 0x1f
+                && (header[1] & 0xff) == 0x8b;
+    }
+
     private static int readFully(InputStream stream, byte[] target) throws IOException {
         int count = 0;
         while (count < target.length) {
@@ -3412,11 +3529,57 @@ public final class XposedInit
         }
     }
 
+    private static boolean isGzipDocument(ContentResolver resolver, Uri uri) {
+        String name = null;
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(uri, null, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex("_display_name");
+                if (index >= 0) {
+                    name = cursor.getString(index);
+                }
+            }
+        } catch (Throwable ignored) {
+            // URI, MIME, and magic checks cover providers without metadata.
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Throwable ignored) {
+                    // Provider-specific close failure.
+                }
+            }
+        }
+
+        if (hasGzipSuffix(name) || hasGzipSuffix(uri.getLastPathSegment())) {
+            return true;
+        }
+
+        try {
+            String mime = resolver.getType(uri);
+            return "application/gzip".equalsIgnoreCase(mime)
+                    || "application/x-gzip".equalsIgnoreCase(mime);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean hasZstdSuffix(String value) {
         if (value == null) {
             return false;
         }
         String lower = value.toLowerCase(Locale.ROOT);
         return lower.endsWith(".zst") || lower.endsWith(".zstd");
+    }
+
+    private static boolean hasGzipSuffix(String value) {
+        if (value == null) {
+            return false;
+        }
+        String lower = value.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".gz")
+                || lower.matches(".*\\.gz\\.\\d+$")
+                || lower.matches(".*\\.\\d+\\.gz$");
     }
 }

@@ -5,7 +5,7 @@ The verifier intentionally uses only the Python standard library so it can run
 both locally and on GitHub Actions. It covers the package invariants that have
 caused real installation/runtime failures: stored/aligned resources.arsc,
 required Xposed assets, ARM64-only native payloads, 16 KiB-compatible ELF load
-segments, and the exported native guard JNI entry point.
+segments, and the exported native guard/rapidgzip JNI entry points.
 """
 
 from __future__ import annotations
@@ -28,17 +28,27 @@ ELF64_PROGRAM_HEADER_SIZE = 56
 MIN_ANDROID_PAGE_ALIGNMENT = 0x4000
 
 XPOSED_ENTRY = b"com.codex.quicktestzstd.XposedInit"
+RAPIDGZIP_CLASS = b"Lcom/codex/quicktestzstd/RapidGzipInputStream;"
 GUARD_JNI_SYMBOL = (
     b"Java_com_codex_quicktestzstd_XposedInit_"
     b"installArchiveCompressorGuardNative"
 )
+RAPIDGZIP_JNI_SYMBOLS = (
+    b"Java_com_codex_quicktestzstd_RapidGzipInputStream_nativeOpen",
+    b"Java_com_codex_quicktestzstd_RapidGzipInputStream_nativeRead",
+    b"Java_com_codex_quicktestzstd_RapidGzipInputStream_nativeClose",
+    b"Java_com_codex_quicktestzstd_RapidGzipInputStream_nativeVersion",
+)
 QTGUARD = "lib/arm64-v8a/libqtguard.so"
+RAPIDGZIP_JNI = "lib/arm64-v8a/librapidgzip_jni.so"
 ZSTD_JNI = "lib/arm64-v8a/libzstd-jni-1.5.7-11.so"
 REQUIRED_ENTRIES = {
     "AndroidManifest.xml",
+    "classes.dex",
     "resources.arsc",
     "assets/xposed_init",
     QTGUARD,
+    RAPIDGZIP_JNI,
     ZSTD_JNI,
 }
 
@@ -72,7 +82,9 @@ def zip_data_offset(apk: Path, info: zipfile.ZipInfo) -> int:
     return info.header_offset + ZIP_LOCAL_HEADER.size + name_size + extra_size
 
 
-def verify_elf(entry: str, data: bytes, required_symbol: bytes | None) -> ElfSummary:
+def verify_elf(
+    entry: str, data: bytes, required_symbols: tuple[bytes, ...]
+) -> ElfSummary:
     require(len(data) >= ELF64_HEADER_SIZE, f"{entry}: truncated ELF")
     require(data[:4] == b"\x7fELF", f"{entry}: not an ELF image")
     require(data[4] == 2, f"{entry}: ELF is not 64-bit")
@@ -110,7 +122,7 @@ def verify_elf(entry: str, data: bytes, required_symbol: bytes | None) -> ElfSum
         alignments.append(alignment)
     require(alignments, f"{entry}: ELF has no PT_LOAD segments")
 
-    if required_symbol is not None:
+    if required_symbols:
         section_offset = struct.unpack_from("<Q", data, 0x28)[0]
         section_entry_size = struct.unpack_from("<H", data, 0x3A)[0]
         section_count = struct.unpack_from("<H", data, 0x3C)[0]
@@ -162,28 +174,33 @@ def verify_elf(entry: str, data: bytes, required_symbol: bytes | None) -> ElfSum
                 f"{entry}: .dynstr exceeds file")
         strings = data[strings_offset:strings_offset + strings_size]
 
-        matching_symbols = 0
-        for cursor in range(symbols_offset, symbols_offset + symbols_size, symbol_size):
-            name_offset, info, other, section_index, value, _ = struct.unpack_from(
-                "<IBBHQQ", data, cursor
+        for required_symbol in required_symbols:
+            matching_symbols = 0
+            for cursor in range(
+                symbols_offset, symbols_offset + symbols_size, symbol_size
+            ):
+                name_offset, info, other, section_index, value, _ = struct.unpack_from(
+                    "<IBBHQQ", data, cursor
+                )
+                require(name_offset < len(strings), f"{entry}: invalid symbol name")
+                name_end = strings.find(b"\0", name_offset)
+                require(name_end >= 0, f"{entry}: unterminated symbol name")
+                if strings[name_offset:name_end] != required_symbol:
+                    continue
+                binding = info >> 4
+                visibility = other & 0x03
+                require(binding in (1, 2),
+                        f"{entry}: JNI symbol is not global/weak")
+                require(visibility in (0, 3),
+                        f"{entry}: JNI symbol is hidden")
+                require(section_index != 0 and value != 0,
+                        f"{entry}: JNI symbol is undefined")
+                matching_symbols += 1
+            require(
+                matching_symbols == 1,
+                f"{entry}: expected one exported {required_symbol!r}, "
+                f"found {matching_symbols}",
             )
-            require(name_offset < len(strings), f"{entry}: invalid symbol name")
-            name_end = strings.find(b"\0", name_offset)
-            require(name_end >= 0, f"{entry}: unterminated symbol name")
-            if strings[name_offset:name_end] != required_symbol:
-                continue
-            binding = info >> 4
-            visibility = other & 0x03
-            require(binding in (1, 2),
-                    f"{entry}: guard JNI symbol is not global/weak")
-            require(visibility in (0, 3),
-                    f"{entry}: guard JNI symbol is hidden")
-            require(section_index != 0 and value != 0,
-                    f"{entry}: guard JNI symbol is undefined")
-            matching_symbols += 1
-        require(matching_symbols == 1,
-                f"{entry}: expected one exported guard JNI symbol, "
-                f"found {matching_symbols}")
 
     return ElfSummary(
         entry=entry,
@@ -225,9 +242,21 @@ def verify(apk: Path) -> list[ElfSummary]:
         require(xposed_entry == XPOSED_ENTRY,
                 f"unexpected Xposed entry: {xposed_entry!r}")
 
+        dex_entries = sorted(
+            name for name in names
+            if name.startswith("classes") and name.endswith(".dex")
+        )
+        require(any(RAPIDGZIP_CLASS in archive.read(name) for name in dex_entries),
+                "RapidGzipInputStream is missing from classes.dex")
+
         return [
-            verify_elf(QTGUARD, archive.read(QTGUARD), GUARD_JNI_SYMBOL),
-            verify_elf(ZSTD_JNI, archive.read(ZSTD_JNI), None),
+            verify_elf(QTGUARD, archive.read(QTGUARD), (GUARD_JNI_SYMBOL,)),
+            verify_elf(
+                RAPIDGZIP_JNI,
+                archive.read(RAPIDGZIP_JNI),
+                RAPIDGZIP_JNI_SYMBOLS,
+            ),
+            verify_elf(ZSTD_JNI, archive.read(ZSTD_JNI), ()),
         ]
 
 

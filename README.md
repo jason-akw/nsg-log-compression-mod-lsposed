@@ -1,15 +1,18 @@
 # NSG Log Compression Mod (LSPosed)
 
-An LSPosed module for QuickTest (`com.qtrun.QuickTest`) that adds
-transparent Zstandard log reading and configurable GZIP/Zstandard archive
-creation.
+An LSPosed module for QuickTest (`com.qtrun.QuickTest`) that adds fast,
+parallel rapidgzip reading, transparent Zstandard reading, and configurable
+GZIP/Zstandard archive creation.
 
 The module-provided interface is English-only. All controls are added under
 `Settings > Experiment`, and Zstandard output is disabled by default.
 
 ## Features
 
+- Opens `.gz` logs through the native rapidgzip 0.16.0 parallel decoder.
 - Opens `.zst` logs transparently from QuickTest.
+- Detects standard and rotated GZIP names by metadata and magic bytes.
+- Verifies GZIP CRC32 and supports concatenated multi-member archives.
 - Saves manual log archives as `.zst` when Zstandard mode is enabled.
 - Converts automatic NSG and trace rotations with the selected format.
 - Suppresses QuickTest's native GZIP compressor while Zstandard mode is active,
@@ -30,12 +33,14 @@ The following controls are injected into `Settings > Experiment`:
 | Setting | Values | Default |
 | --- | --- | --- |
 | Save logs as Zstandard | Off / On | Off |
+| GZIP read worker threads | 1, 2, 4, 8, Auto | Auto |
 | GZIP compression level | 1-9 | 6 |
 | GZIP worker threads | 1, 2, 4, 8, Auto | 1 |
 | Zstandard compression level | 1, 3, 6, 9, 12, 15, 19, 22 | 3 |
 | Zstandard worker threads | 1, 2, 4, 8, Auto | 1 |
 
-`Auto` uses the available CPU count, capped at eight workers.
+Compression `Auto` uses the available CPU count, capped at eight workers.
+GZIP read `Auto` delegates core selection to rapidgzip.
 
 Changing the format restarts QuickTest so the native logger guard can be
 installed before the next rotation.
@@ -104,8 +109,13 @@ gradle --no-daemon :app:assembleRelease
 ```
 
 The build extracts the ARM64 `libzstd-jni-1.5.7-11.so` from its pinned Maven
-dependency and builds `libqtguard.so` with the NDK. Release signing credentials
-are intentionally not stored in this repository.
+dependency and builds `libqtguard.so` plus `librapidgzip_jni.so` with the NDK.
+Release signing credentials are intentionally not stored in this repository.
+
+rapidgzip 0.16.0 is vendored as a minimized, provenance-pinned header source
+set under [`third_party/rapidgzip`](third_party/rapidgzip). The Android target
+uses platform `libz`; upstream tools, Python bindings, benchmark results,
+ISA-L, rpmalloc, and bundled zlib copies are excluded.
 
 The checked-in Aircompressor JAR is a Zstandard-only Android compatibility
 fallback. Its patch source and rebuild notes are under
@@ -113,7 +123,7 @@ fallback. Its patch source and rebuild notes are under
 
 ## Verification
 
-Version 2.20's dynamic native locator passed simulated Android loading and
+The dynamic native locator passed simulated Android loading and
 relocation against all seven qtrun versions listed above, plus the Google Play
 4.8.8 package. The Experiment fragment, inflater, manager/screen/children
 graph, handler owner, handler Context, and Preference attach/setter members are
@@ -133,12 +143,21 @@ The compression paths were tested on a Pixel 7 with QuickTest 4.8.8:
 - The signed v2.19 release uses APK Signature Scheme v1, v2, and v3.
 - `resources.arsc` is uncompressed and four-byte aligned for Android R+.
 
+The rapidgzip read path was tested separately on an ARM64 Android 16 device:
+
+- rapidgzip decoded 52.1 MB single-member and concatenated-member fixtures to
+  identical SHA-256 output; a truncated fixture raised an EOF error.
+- On the same device, decoding a 520.6 MB log to `/dev/null` took 1.13 s with
+  one worker and 0.65 s with eight workers; the eight-worker run peaked at ten
+  process threads including the test main/monitor threads.
+
 Useful LSPosed verification messages include:
 
 ```text
 native automatic gzip dynamically disabled at ArchiveCompressor::run
 parallel zstd finished; requestedWorkers=...; peakWorkers=...
 parallel gzip finished; requestedWorkers=...; peakWorkers=...
+rapidgzip 0.16.0 decoding ...; workers=...
 automatic rotate committed through NSG document handler
 ```
 

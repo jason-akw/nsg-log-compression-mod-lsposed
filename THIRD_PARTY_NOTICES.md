@@ -1,5 +1,16 @@
 # Third-party notices
 
+## rapidgzip 0.16.0
+
+The native parallel GZIP reader includes selected source trees from
+[mxmlnkn/rapidgzip](https://github.com/mxmlnkn/rapidgzip), tag
+`rapidgzip-v0.16.0`, and its pinned librapidarchive source.
+
+rapidgzip and librapidarchive are dual-licensed under the Apache License 2.0
+or the MIT License. Copyright (c) 2019-2023 Maximilian Knespel. Both upstream
+license texts and exact source provenance are included under
+`third_party/rapidgzip`.
+
 ## Aircompressor 0.27
 
 The Android-compatible Zstandard fallback in

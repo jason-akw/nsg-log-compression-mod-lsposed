@@ -48,7 +48,11 @@ jobs:
           tools/verify_java_contracts.py
 
       - name: Build debug and release APKs
-        run: gradle --no-daemon :app:assembleDebug :app:assembleRelease
+        run: >-
+          gradle --no-daemon
+          :app:assembleDebug
+          :app:assembleRelease
+          :app:assembleDebugAndroidTest
 
       - name: Verify module APK packaging
         run: >-

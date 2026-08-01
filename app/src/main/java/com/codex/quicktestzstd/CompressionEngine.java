@@ -33,6 +33,7 @@ final class CompressionEngine {
     static final String PREF_ZSTD = "quicktest_log_save_zstd";
     static final String PREF_GZIP_LEVEL = "quicktest_log_gzip_level";
     static final String PREF_GZIP_THREADS = "quicktest_log_gzip_threads";
+    static final String PREF_RAPIDGZIP_THREADS = "quicktest_log_rapidgzip_threads";
     static final String PREF_ZSTD_LEVEL = "quicktest_log_zstd_level";
     static final String PREF_ZSTD_THREADS = "quicktest_log_zstd_threads";
     static final String PREFS_SUFFIX = "_preferences";
@@ -213,6 +214,25 @@ final class CompressionEngine {
 
     static void setModuleApkPath(String path) {
         moduleApkPath = path;
+    }
+
+    /** Zero selects rapidgzip's automatic core count. */
+    static int readRapidGzipThreads(Context context) {
+        if (context == null) {
+            return 0;
+        }
+        SharedPreferences preferences = context.getSharedPreferences(
+                context.getPackageName() + PREFS_SUFFIX,
+                Context.MODE_PRIVATE);
+        String text = preferences.getString(PREF_RAPIDGZIP_THREADS, "auto");
+        if ("auto".equals(text)) {
+            return 0;
+        }
+        try {
+            return Math.max(1, Math.min(8, Integer.parseInt(text)));
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     static Result compress(
