@@ -1,6 +1,6 @@
 # NSG Log Compression Mod (LSPosed)
 
-An LSPosed module for QuickTest 4.8.8 (`com.qtrun.QuickTest`) that adds
+An LSPosed module for QuickTest (`com.qtrun.QuickTest`) that adds
 transparent Zstandard log reading and configurable GZIP/Zstandard archive
 creation.
 
@@ -14,6 +14,8 @@ The module-provided interface is English-only. All controls are added under
 - Converts automatic NSG and trace rotations with the selected format.
 - Suppresses QuickTest's native GZIP compressor while Zstandard mode is active,
   so a rotation produces Zstandard output instead of an intermediate `.gz`.
+- Locates the native `ArchiveCompressor::run` vtable slot dynamically through
+  C++ RTTI instead of embedding a QuickTest-version-specific address.
 - Supports parallel 4 MiB Zstandard frames and concatenated GZIP members.
 - Shows live progress for automatic NSG rotation, trace rotation, and manual
   save/archive operations in both formats.
@@ -40,14 +42,24 @@ installed before the next rotation.
 
 ## Compatibility
 
-- QuickTest 4.8.8
+- Dynamically verified QuickTest releases: 4.7.14, 4.8.1, 4.8.3, 4.8.4,
+  4.8.7, and 4.8.8
 - Package: `com.qtrun.QuickTest`
 - Android 6.0 or newer
 - ARM64 devices
 - LSPosed API 93 or newer
 
-The native rotation guard contains QuickTest 4.8.8 ARM64-specific offsets.
-Other QuickTest versions require new offsets and verification.
+The native guard searches the loaded ARM64 ELF image for the unique
+`Arch::ArchiveCompressor` RTTI/typeinfo/vtable chain, verifies every pointer,
+and patches only the resolved `run()` slot. If a future build removes that RTTI
+or produces an ambiguous match, the guard reports an error and leaves the
+target untouched.
+
+To verify another APK offline:
+
+```text
+python tools/verify_dynamic_guard.py QuickTest-release.apk
+```
 
 ## Install
 
@@ -90,7 +102,12 @@ fallback. Its patch source and rebuild notes are under
 
 ## Verification
 
-Version 2.19 was tested on a Pixel 7 with QuickTest 4.8.8:
+Version 2.20's dynamic native locator passed simulated Android loading and
+relocation against all six QuickTest versions listed above. The Experiment
+screen inflater and concrete log-handler rename hook are also resolved at
+runtime, covering the obfuscated-class changes between 4.7.x and 4.8.x.
+
+The compression paths were tested on a Pixel 7 with QuickTest 4.8.8:
 
 - Zstandard level 22 with 8 workers processed 63.1 MiB and 195.4 MiB rotations
   with all eight workers active; both outputs passed `zstd -t`.
@@ -101,16 +118,10 @@ Version 2.19 was tested on a Pixel 7 with QuickTest 4.8.8:
 - The signed v2.19 release uses APK Signature Scheme v1, v2, and v3.
 - `resources.arsc` is uncompressed and four-byte aligned for Android R+.
 
-Signed v2.19 APK SHA-256:
-
-```text
-0631F60782E9D8DEE07EAE1D51EFA96E4DF7D63507D4FA1954008E4E8796510C
-```
-
 Useful LSPosed verification messages include:
 
 ```text
-native automatic gzip disabled at ArchiveCompressor::run
+native automatic gzip dynamically disabled at ArchiveCompressor::run
 parallel zstd finished; requestedWorkers=...; peakWorkers=...
 parallel gzip finished; requestedWorkers=...; peakWorkers=...
 automatic rotate committed through NSG document handler

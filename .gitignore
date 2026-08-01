@@ -14,3 +14,5 @@ captures/
 *.aab
 *.zst
 *.gz
+__pycache__/
+*.pyc

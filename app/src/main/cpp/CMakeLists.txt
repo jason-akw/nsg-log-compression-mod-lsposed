@@ -14,4 +14,5 @@ target_compile_options(
 target_link_options(
         qtguard
         PRIVATE
-        -Wl,--gc-sections)
+        -Wl,--gc-sections
+        -Wl,-z,max-page-size=16384)

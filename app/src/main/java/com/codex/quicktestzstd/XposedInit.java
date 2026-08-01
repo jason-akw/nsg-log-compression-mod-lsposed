@@ -22,15 +22,13 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.BufferedReader;
 import java.io.Closeable;
 import java.io.File;
-import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
-import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -52,7 +50,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * Adds transparent zstd log reading and an optional zstd-only archive path to
- * QuickTest 4.8.8.
+ * QuickTest releases with the Arch logging runtime.
  */
 public final class XposedInit
         implements IXposedHookLoadPackage, IXposedHookZygoteInit {
@@ -87,9 +85,7 @@ public final class XposedInit
     private static final Object TRACE_ROTATE_LOCK = new Object();
     private static final Object AUTOMATIC_LOG_LOCK = new Object();
     private static final Object NATIVE_ARCHIVE_GUARD_LOCK = new Object();
-    private static final long ARCHIVE_COMPRESSOR_RUN_SLOT = 0x03d2cb08L;
-    private static final long ARCHIVE_COMPRESSOR_RUN = 0x031bc874L;
-    private static final long ARCHIVE_COMPRESSOR_RETURN = 0x031bca0cL;
+    private static final Object RENAME_HOOK_LOCK = new Object();
     private static final String MODULE_PACKAGE = "com.codex.quicktestzstd";
     private static final String COMPRESSION_PROGRESS_TAG =
             "quicktest_zstd_compression_progress";
@@ -99,6 +95,8 @@ public final class XposedInit
             new HashMap<String, String>();
     private static final Map<String, String> automaticLogCompleted =
             new HashMap<String, String>();
+    private static final Set<Class<?>> hookedRenameHandlerClasses =
+            new HashSet<Class<?>>();
     private static final Pattern CHANNEL_COMPRESS_PROPERTY = Pattern.compile(
             "(?im)(channels\\.[^\\r\\n=]+\\.compress\\s*=\\s*)"
                     + "(?:true|yes|1)");
@@ -272,20 +270,58 @@ public final class XposedInit
 
     private static void installExperimentSwitchHook(ClassLoader classLoader) {
         try {
-            XposedHelpers.findAndHookMethod(
-                    "t7.t",
-                    classLoader,
-                    "i0",
-                    String.class,
+            Class<?> fragmentBase = XposedHelpers.findClass(
+                    "androidx.preference.c", classLoader);
+            Method inflateMethod = null;
+            for (Method method : fragmentBase.getDeclaredMethods()) {
+                Class<?>[] parameters = method.getParameterTypes();
+                if (method.getReturnType() == void.class
+                        && parameters.length == 2
+                        && parameters[0] == int.class
+                        && parameters[1] == String.class) {
+                    if (inflateMethod != null) {
+                        throw new IOException(
+                                "multiple PreferenceFragment inflate methods");
+                    }
+                    inflateMethod = method;
+                }
+            }
+            if (inflateMethod == null) {
+                throw new IOException(
+                        "PreferenceFragment inflate method not found");
+            }
+            XposedBridge.hookMethod(
+                    inflateMethod,
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            addExperimentSwitch(param.thisObject);
+                            if (param.args.length > 0
+                                    && param.args[0] instanceof Integer
+                                    && isExperimentPreferenceResource(
+                                            param.thisObject,
+                                            ((Integer) param.args[0]).intValue())) {
+                                addExperimentSwitch(param.thisObject);
+                            }
                         }
                     });
-            XposedBridge.log("QuickTest Log Zstd: Experiment switch hook installed");
+            XposedBridge.log(
+                    "QuickTest Log Zstd: dynamic Experiment screen hook installed at "
+                            + fragmentBase.getName() + "."
+                            + inflateMethod.getName());
         } catch (Throwable t) {
             XposedBridge.log("QuickTest Log Zstd: Experiment hook installation failed: " + t);
+        }
+    }
+
+    private static boolean isExperimentPreferenceResource(
+            Object fragment, int resourceId) {
+        try {
+            Context context = (Context) XposedHelpers.callMethod(fragment, "p");
+            return context != null
+                    && "pref_experiment".equals(
+                            context.getResources().getResourceEntryName(resourceId));
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -300,8 +336,6 @@ public final class XposedInit
                     XposedHelpers.findClass("com.qtrun.sys.TestService", classLoader);
             final Class<?> handlerBase =
                     XposedHelpers.findClass("com.qtrun.sys.f", classLoader);
-            final Class<?> localHandler =
-                    XposedHelpers.findClass("t7.g0$a", classLoader);
 
             XposedHelpers.findAndHookMethod(
                     serviceClass,
@@ -312,6 +346,8 @@ public final class XposedInit
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args.length > 0 && param.args[0] != null) {
                                 logFileHandler = param.args[0];
+                                installHandlerRenameHook(
+                                        param.args[0].getClass());
                                 XposedBridge.log("QuickTest Log Zstd: log handler captured");
                             }
                         }
@@ -434,70 +470,90 @@ public final class XposedInit
                         }
                     });
 
-            XC_MethodHook renameHook = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    ArchiveSession session = getActiveArchiveSession();
-                    if (session == null
-                            || Boolean.TRUE.equals(INTERNAL_HANDLER_IO.get())
-                            || param.args.length < 2
-                            || !(param.args[0] instanceof String)
-                            || !(param.args[1] instanceof String)) {
-                        return;
-                    }
-
-                    String from = (String) param.args[0];
-                    String to = (String) param.args[1];
-                    XposedBridge.log(
-                            "QuickTest Log Zstd: archive rename candidate "
-                                    + from + " -> " + to + "; thread="
-                                    + Thread.currentThread().getName());
-
-                    String rawSource;
-                    boolean shouldSchedule = false;
-                    synchronized (session) {
-                        session.handler = param.thisObject;
-                        rawSource = resolveRawSourceForRename(session, from);
-                        if (rawSource != null
-                                && !session.conversionScheduled
-                                && !session.directSaved) {
-                            session.conversionScheduled = true;
-                            shouldSchedule = true;
-                        }
-                    }
-                    if (rawSource == null) {
-                        return;
-                    }
-
-                    // The native rename is always suppressed for this session,
-                    // including a late POCO worker arriving after commit.
-                    param.setResult(null);
-                    if (shouldSchedule) {
-                        String stableSource = stageArchiveSource(
-                                session, rawSource, to);
-                        if (stableSource == null) {
-                            XposedBridge.log(
-                                    "QuickTest Log Zstd: source staging failed; "
-                                            + "using synchronous fallback");
-                            runArchiveConversion(session, rawSource, to);
-                            return;
-                        }
-                        // Return the native worker immediately as well. The
-                        // caller can otherwise wait for this rename thread,
-                        // which blocks the main looper and delays every
-                        // progress frame until compression has completed.
-                        startArchiveConversionAsync(
-                                session, stableSource, to);
-                    }
-                }
-            };
-
-            XposedBridge.hookAllMethods(handlerBase, "renameTo", renameHook);
-            XposedBridge.hookAllMethods(localHandler, "renameTo", renameHook);
+            installHandlerRenameHook(handlerBase);
             XposedBridge.log("QuickTest Log Zstd: archive hooks installed");
         } catch (Throwable t) {
             XposedBridge.log(
                     "QuickTest Log Zstd: archive hook installation failed: " + t);
+        }
+    }
+
+    private static void installHandlerRenameHook(Class<?> handlerClass) {
+        if (handlerClass == null) {
+            return;
+        }
+        synchronized (RENAME_HOOK_LOCK) {
+            if (hookedRenameHandlerClasses.contains(handlerClass)) {
+                return;
+            }
+            Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(
+                    handlerClass,
+                    "renameTo",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param)
+                                throws Throwable {
+                            handleArchiveRename(param);
+                        }
+                    });
+            hookedRenameHandlerClasses.add(handlerClass);
+            XposedBridge.log(
+                    "QuickTest Log Zstd: rename hook resolved dynamically for "
+                            + handlerClass.getName()
+                            + "; methods=" + hooks.size());
+        }
+    }
+
+    private static void handleArchiveRename(
+            XC_MethodHook.MethodHookParam param) throws Throwable {
+        ArchiveSession session = getActiveArchiveSession();
+        if (session == null
+                || Boolean.TRUE.equals(INTERNAL_HANDLER_IO.get())
+                || param.args.length < 2
+                || !(param.args[0] instanceof String)
+                || !(param.args[1] instanceof String)) {
+            return;
+        }
+
+        String from = (String) param.args[0];
+        String to = (String) param.args[1];
+        XposedBridge.log(
+                "QuickTest Log Zstd: archive rename candidate "
+                        + from + " -> " + to + "; thread="
+                        + Thread.currentThread().getName());
+
+        String rawSource;
+        boolean shouldSchedule = false;
+        synchronized (session) {
+            session.handler = param.thisObject;
+            rawSource = resolveRawSourceForRename(session, from);
+            if (rawSource != null
+                    && !session.conversionScheduled
+                    && !session.directSaved) {
+                session.conversionScheduled = true;
+                shouldSchedule = true;
+            }
+        }
+        if (rawSource == null) {
+            return;
+        }
+
+        // The native rename is always suppressed for this session,
+        // including a late POCO worker arriving after commit.
+        param.setResult(null);
+        if (shouldSchedule) {
+            String stableSource = stageArchiveSource(session, rawSource, to);
+            if (stableSource == null) {
+                XposedBridge.log(
+                        "QuickTest Log Zstd: source staging failed; "
+                                + "using synchronous fallback");
+                runArchiveConversion(session, rawSource, to);
+                return;
+            }
+            // Return the native worker immediately as well. The caller can
+            // otherwise wait for this rename thread, which blocks the main
+            // looper and delays every progress frame until compression ends.
+            startArchiveConversionAsync(session, stableSource, to);
         }
     }
 
@@ -602,9 +658,10 @@ public final class XposedInit
      * FileChannelAuto starts ArchiveCompressor directly from native code, so
      * Java archive hooks never see automatic rotations. Replace only its
      * virtual run slot while custom compression is active. The replacement is
-     * an existing ARM64 return instruction in the same image, which avoids
-     * modifying executable code and leaves normal gzip untouched when all
-     * settings are at their defaults.
+     * an existing ARM64 return instruction in the same image. Native code
+     * resolves the RTTI/typeinfo/vtable graph at runtime, so no app-version
+     * offset is embedded in the module. This avoids modifying executable code
+     * and leaves normal gzip untouched when all settings are at defaults.
      */
     private static void startNativeArchiveGuard() {
         final long generation = ++nativeArchiveGuardGeneration;
@@ -627,9 +684,7 @@ public final class XposedInit
                                                 + "gzip retained for default settings");
                                 return;
                             }
-                            long base = findLibraryBase("libqtrun_arch_jni.so");
-                            if (base != 0L
-                                    && installNativeArchiveGuard(base, settings)) {
+                            if (installNativeArchiveGuard(settings)) {
                                 return;
                             }
                         }
@@ -657,46 +712,25 @@ public final class XposedInit
     }
 
     private static boolean installNativeArchiveGuard(
-            long base,
             CompressionEngine.Settings settings) throws Throwable {
         synchronized (NATIVE_ARCHIVE_GUARD_LOCK) {
             if (nativeArchiveGuardInstalled) {
                 return true;
             }
-            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-            Field field = unsafeClass.getDeclaredField("theUnsafe");
-            field.setAccessible(true);
-            Object unsafe = field.get(null);
-            long slot = base + ARCHIVE_COMPRESSOR_RUN_SLOT;
-            long expected = base + ARCHIVE_COMPRESSOR_RUN;
-            long replacement = base + ARCHIVE_COMPRESSOR_RETURN;
-            long current = ((Long) unsafeClass
-                    .getMethod("getLong", long.class)
-                    .invoke(unsafe, slot)).longValue();
-            if (current == replacement) {
-                nativeArchiveGuardInstalled = true;
-                return true;
-            }
-            if (current != expected) {
-                throw new IOException(
-                        "unexpected ArchiveCompressor slot 0x"
-                                + Long.toHexString(current));
-            }
             ensureNativeGuardLoaded();
-            if (!patchArchiveCompressorNative(
-                    slot, expected, replacement)) {
-                throw new IOException("native ArchiveCompressor patch rejected");
-            }
-            long verified = ((Long) unsafeClass
-                    .getMethod("getLong", long.class)
-                    .invoke(unsafe, slot)).longValue();
-            if (verified != replacement) {
-                throw new IOException("ArchiveCompressor slot verification failed");
+            long slotOffset = installArchiveCompressorGuardNative();
+            if (slotOffset <= 0L) {
+                throw new IOException(
+                        "dynamic ArchiveCompressor guard failed: "
+                                + nativeGuardError(slotOffset));
             }
             nativeArchiveGuardInstalled = true;
             XposedBridge.log(
-                    "QuickTest Log Zstd: native automatic gzip disabled at "
-                            + "ArchiveCompressor::run; format="
+                    "QuickTest Log Zstd: native automatic gzip dynamically "
+                            + "disabled at ArchiveCompressor::run; "
+                            + "vtableSlotOffset=0x"
+                            + Long.toHexString(slotOffset)
+                            + "; format="
                             + settings.format.label
                             + "; level=" + settings.level()
                             + "; threads=" + settings.threads());
@@ -737,37 +771,37 @@ public final class XposedInit
         nativeGuardLibraryLoaded = true;
     }
 
-    private static native boolean patchArchiveCompressorNative(
-            long slot, long expected, long replacement);
+    private static native long installArchiveCompressorGuardNative();
 
-    private static long findLibraryBase(String libraryName) {
-        BufferedReader reader = null;
-        try {
-            reader = new BufferedReader(new FileReader("/proc/self/maps"));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (!line.contains(libraryName)) {
-                    continue;
-                }
-                String[] columns = line.trim().split("\\s+");
-                if (columns.length < 3) {
-                    continue;
-                }
-                String[] range = columns[0].split("-");
-                if (range.length != 2) {
-                    continue;
-                }
-                long start = Long.parseLong(range[0], 16);
-                long offset = Long.parseLong(columns[2], 16);
-                return start - offset;
-            }
-        } catch (Throwable failure) {
-            XposedBridge.log(
-                    "QuickTest Log Zstd: library map lookup failed: " + failure);
-        } finally {
-            closeQuietly(reader);
+    private static String nativeGuardError(long code) {
+        switch ((int) code) {
+            case -1:
+                return "target library not loaded";
+            case -2:
+                return "unsupported or invalid target ELF image";
+            case -3:
+                return "ArchiveCompressor RTTI was not unique";
+            case -4:
+                return "ArchiveCompressor typeinfo was not unique";
+            case -5:
+                return "ArchiveCompressor vtable was not unique";
+            case -6:
+                return "ArchiveCompressor vtable validation failed";
+            case -7:
+                return "ArchiveCompressor return stub was not found";
+            case -8:
+                return "vtable page permissions were unavailable";
+            case -9:
+                return "vtable page could not be made writable";
+            case -10:
+                return "ArchiveCompressor run slot changed during patch";
+            case -11:
+                return "vtable page permissions could not be restored";
+            case -12:
+                return "ArchiveCompressor run slot verification failed";
+            default:
+                return "native error " + code;
         }
-        return 0L;
     }
 
     /**
