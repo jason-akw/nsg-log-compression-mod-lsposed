@@ -28,7 +28,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -143,6 +145,18 @@ public final class XposedInit
             this.handler = handler;
             this.settings = settings;
             this.progress = progress;
+        }
+    }
+
+    private static final class PreferenceFields {
+        final String key;
+        final String title;
+        final String summary;
+
+        PreferenceFields(String key, String title, String summary) {
+            this.key = key;
+            this.title = title;
+            this.summary = summary;
         }
     }
 
@@ -1600,6 +1614,8 @@ public final class XposedInit
             if (children == null) {
                 return;
             }
+            PreferenceFields preferenceFields = resolvePreferenceFields(
+                    fragment, children);
 
             boolean changed = false;
             changed |= addSwitchPreference(
@@ -1608,6 +1624,7 @@ public final class XposedInit
                     screen,
                     children,
                     context,
+                    preferenceFields,
                     CompressionEngine.PREF_ZSTD,
                     "Save logs as Zstandard (.zst)",
                     "When enabled, every log archive and automatic rotate "
@@ -1624,6 +1641,7 @@ public final class XposedInit
                     screen,
                     children,
                     context,
+                    preferenceFields,
                     CompressionEngine.PREF_GZIP_LEVEL,
                     "GZIP compression level",
                     new String[] {
@@ -1642,6 +1660,7 @@ public final class XposedInit
                     screen,
                     children,
                     context,
+                    preferenceFields,
                     CompressionEngine.PREF_GZIP_THREADS,
                     "GZIP worker threads",
                     threadEntries(),
@@ -1655,6 +1674,7 @@ public final class XposedInit
                     screen,
                     children,
                     context,
+                    preferenceFields,
                     CompressionEngine.PREF_ZSTD_LEVEL,
                     "Zstandard compression level",
                     new String[] {
@@ -1671,6 +1691,7 @@ public final class XposedInit
                     screen,
                     children,
                     context,
+                    preferenceFields,
                     CompressionEngine.PREF_ZSTD_THREADS,
                     "Zstandard worker threads",
                     threadEntries(),
@@ -1702,20 +1723,19 @@ public final class XposedInit
             Object screen,
             ArrayList<Object> children,
             Context context,
+            PreferenceFields fields,
             String key,
             String title,
             String summary,
-            boolean checked) {
+            boolean checked) throws Throwable {
         if (XposedHelpers.callMethod(fragment, "d", key) != null) {
             return false;
         }
         Class<?> preferenceClass = XposedHelpers.findClass(
                 "androidx.preference.SwitchPreferenceCompat",
                 fragment.getClass().getClassLoader());
-        Object preference = XposedHelpers.newInstance(preferenceClass, context, null);
-        XposedHelpers.setObjectField(preference, "l", key);
-        XposedHelpers.setObjectField(preference, "h", title);
-        XposedHelpers.setObjectField(preference, "i", summary);
+        Object preference = newPreference(
+                preferenceClass, context, fields, key, title, summary);
         XposedHelpers.setBooleanField(preference, "O", checked);
         attachPreference(preference, manager, screen, children);
         return true;
@@ -1727,20 +1747,20 @@ public final class XposedInit
             Object screen,
             ArrayList<Object> children,
             Context context,
+            PreferenceFields fields,
             String key,
             String title,
             String[] entries,
             String[] values,
-            String currentValue) {
+            String currentValue) throws Throwable {
         if (XposedHelpers.callMethod(fragment, "d", key) != null) {
             return false;
         }
         Class<?> preferenceClass = XposedHelpers.findClass(
                 "androidx.preference.ListPreference",
                 fragment.getClass().getClassLoader());
-        Object preference = XposedHelpers.newInstance(preferenceClass, context, null);
-        XposedHelpers.setObjectField(preference, "l", key);
-        XposedHelpers.setObjectField(preference, "h", title);
+        Object preference = newPreference(
+                preferenceClass, context, fields, key, title, null);
         XposedHelpers.setObjectField(preference, "U", entries);
         XposedHelpers.setObjectField(preference, "V", values);
         XposedHelpers.setObjectField(preference, "W", currentValue);
@@ -1748,6 +1768,140 @@ public final class XposedInit
         XposedHelpers.setBooleanField(preference, "Y", true);
         attachPreference(preference, manager, screen, children);
         return true;
+    }
+
+    private static PreferenceFields resolvePreferenceFields(
+            Object fragment,
+            ArrayList<Object> children) throws Throwable {
+        ClassLoader classLoader = fragment.getClass().getClassLoader();
+        Class<?> preferenceClass = XposedHelpers.findClass(
+                "androidx.preference.Preference", classLoader);
+        ArrayList<Field> stringFields = new ArrayList<Field>();
+        ArrayList<Field> textFields = new ArrayList<Field>();
+        for (Field field : preferenceClass.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())) {
+                continue;
+            }
+            field.setAccessible(true);
+            if (field.getType() == String.class) {
+                stringFields.add(field);
+            } else if (field.getType() == CharSequence.class) {
+                textFields.add(field);
+            }
+        }
+        if (textFields.size() != 2) {
+            throw new IOException(
+                    "unexpected Preference CharSequence field count: "
+                            + textFields.size());
+        }
+
+        String knownKey = "disable_service_hiagent";
+        Object reference = XposedHelpers.callMethod(fragment, "d", knownKey);
+        if (reference == null) {
+            knownKey = null;
+            for (Object child : children) {
+                if (!preferenceClass.isInstance(child)) {
+                    continue;
+                }
+                for (Field field : stringFields) {
+                    Object value = field.get(child);
+                    if (!(value instanceof String)
+                            || ((String) value).length() == 0) {
+                        continue;
+                    }
+                    Object found = XposedHelpers.callMethod(
+                            fragment, "d", value);
+                    if (found == child) {
+                        reference = child;
+                        knownKey = (String) value;
+                        break;
+                    }
+                }
+                if (reference != null) {
+                    break;
+                }
+            }
+        }
+        if (reference == null || knownKey == null) {
+            throw new IOException("Preference key reference was not found");
+        }
+
+        Field keyField = null;
+        for (Field field : stringFields) {
+            if (knownKey.equals(field.get(reference))) {
+                if (keyField != null) {
+                    throw new IOException("Preference key field was ambiguous");
+                }
+                keyField = field;
+            }
+        }
+        if (keyField == null) {
+            throw new IOException("Preference key field was not found");
+        }
+
+        Field firstText = textFields.get(0);
+        Field secondText = textFields.get(1);
+        if (firstText.getName().compareTo(secondText.getName()) > 0) {
+            Field swap = firstText;
+            firstText = secondText;
+            secondText = swap;
+        }
+        String rendered = reference.toString();
+        Field titleField = null;
+        for (Field field : textFields) {
+            Object value = field.get(reference);
+            if (value == null) {
+                continue;
+            }
+            String text = value.toString();
+            if (text.length() > 0
+                    && (rendered.equals(text)
+                            || rendered.startsWith(text + " "))) {
+                if (titleField != null) {
+                    titleField = null;
+                    break;
+                }
+                titleField = field;
+            }
+        }
+        if (titleField == null) {
+            titleField = firstText;
+        }
+        Field summaryField = titleField == firstText
+                ? secondText : firstText;
+
+        PreferenceFields fields = new PreferenceFields(
+                keyField.getName(),
+                titleField.getName(),
+                summaryField.getName());
+        XposedBridge.log(
+                "QuickTest Log Zstd: Preference fields resolved dynamically; "
+                        + "key=" + fields.key
+                        + "; title=" + fields.title
+                        + "; summary=" + fields.summary);
+        return fields;
+    }
+
+    /**
+     * Writes only fields resolved from a live target Preference. qtrun and
+     * Google Play 4.8.8 use different obfuscated names for the same fields.
+     */
+    private static Object newPreference(
+            Class<?> preferenceClass,
+            Context context,
+            PreferenceFields fields,
+            String key,
+            String title,
+            String summary) throws Throwable {
+        Object preference = XposedHelpers.newInstance(
+                preferenceClass, context, null);
+        XposedHelpers.setObjectField(preference, fields.key, key);
+        XposedHelpers.setObjectField(preference, fields.title, title);
+        if (summary != null) {
+            XposedHelpers.setObjectField(
+                    preference, fields.summary, summary);
+        }
+        return preference;
     }
 
     private static void attachPreference(

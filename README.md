@@ -117,6 +117,9 @@ relocation against all six QuickTest versions listed above, including both
 4.8.8 package variants. The Experiment
 screen inflater and concrete log-handler rename hook are also resolved at
 runtime, covering the obfuscated-class changes between 4.7.x and 4.8.x.
+Injected Preference key/title/summary fields are resolved from a live target
+Preference rather than assuming qtrun-only obfuscated names, covering the
+different AndroidX field layout in the Google Play flavor.
 
 The compression paths were tested on a Pixel 7 with QuickTest 4.8.8:
 

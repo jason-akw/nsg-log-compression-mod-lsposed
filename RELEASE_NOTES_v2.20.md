@@ -22,6 +22,9 @@
   name instead of assuming the Experiment fragment is `t7.t`.
 - Resolves the active log-handler subclass from the object supplied to
   `TestService.setLogFileHandler`, replacing the fixed `t7.g0$a` class name.
+- Resolves Preference key/title/summary fields from a live target Preference
+  instead of assuming qtrun-only names. Google Play 4.8.8 shifts those
+  obfuscated fields even though its Preference behavior is unchanged.
 
 ## Offline verification
 
